@@ -67,6 +67,11 @@ signalé tout de suite, avant de relancer.
 **Botlane**, **Premades**, **Compos en équipe**, **Détection de smurfs** (tableau
 des candidats avec chaque critère).
 
+Compos en équipe : en plus des ranked, on prend les normales (draft, blind,
+quickplay), la Clash et les customs (scrims) sur la Faille, dès que 3 joueurs
+de la liste ou plus sont dans la même équipe. Ces games ne servent qu'à cette
+page (pas aux stats par joueur) et ne coûtent que les games à 3+ joueurs.
+
 ## Rafraîchir un rapport
 
 - **Rafraîchir** : relance l'analyse avec les mêmes joueurs et réglages. Les

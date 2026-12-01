@@ -190,4 +190,48 @@ def collect(client: RiotClient, static: Static, roster: dict[str, str], days: in
         recs.sort(key=lambda r: r["start"], reverse=True)
         p["records"] = recs
 
-    return {"players": players, "summaries": summaries, "start_time": start_time, "games": games}
+    team_games = collect_team_games(client, players, start_time, set(games), progress)
+    return {"players": players, "summaries": summaries, "start_time": start_time, "games": games,
+            "team_summaries": team_games}
+
+
+# Summoner's Rift queues kept for the team compos besides ranked: custom games
+# (scrims, queue 0), normal draft / blind, quickplay, clash.
+TEAM_QUEUES = {0, 400, 430, 490, 700}
+STACK_MIN = 3        # roster players on the same team for a game to count as a stack
+OTHER_IDS = 200      # how far back to read each player's full match list (2 requests)
+
+
+def collect_team_games(client: RiotClient, players: dict, start_time: int, known: set,
+                       progress: Progress) -> dict:
+    """Non-ranked games (normals, customs...) played by 3+ roster players, for the
+    team compos only: they never enter the per-player stats. Only ids found in the
+    lists of 3 players or more are downloaded, so solo normals and ARAMs cost nothing."""
+    if len(players) < STACK_MIN:
+        return {}
+    seen: dict[str, list[str]] = {}
+    for p in players.values():
+        ranked = set(p["ids"])
+        try:
+            ids = client.match_ids(p["puuid"], start_time=start_time, type_=None, limit=OTHER_IDS)
+        except RiotError as e:
+            progress.log(f"Liste des games hors ranked de {p['name']} indisponible : {e}")
+            continue
+        for mid in ids:
+            if mid not in ranked and mid not in known:
+                seen.setdefault(mid, []).append(p["puuid"])
+    todo = [(mid, who) for mid, who in seen.items() if len(who) >= STACK_MIN]
+    if not todo:
+        return {}
+    progress.log(f"{len(todo)} games hors ranked (normales, customs…) à 3 joueurs ou plus, pour les compos en équipe…")
+    out = {}
+
+    def one(item):
+        mid, who = item
+        return mid, client.match(mid, who[0])
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for mid, m in ex.map(one, todo):
+            if m and valid_game(m) and m["info"].get("queueId") in TEAM_QUEUES:
+                out[mid] = match_summary(m)
+    return out
