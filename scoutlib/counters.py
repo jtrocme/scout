@@ -1,7 +1,7 @@
 """Lane matchup win rates, from u.gg's public stats files.
 
 u.gg publishes one JSON per champion and patch with every lane matchup
-(wins, games and gold lead at 15 min, from that champion's side). We keep
+(wins, games and gold lead at 15 min, from the OPPONENT's side). We keep
 only the worldwide numbers, merge the last two patches so a fresh patch
 still has enough games, and cache the result on disk.
 
@@ -101,7 +101,9 @@ def matchups(champ: int, role: str, tier: str = "emerald_plus") -> dict:
     for opp, (wins, games, gold) in acc.items():
         if games < 1:
             continue
-        out.append({"champ": opp, "g": games, "wr": 1 - wins / games, "gd15": -gold / games,
+        # u.gg's numbers are already the opponent's (checked: in Renekton's file
+        # Illaoi/Teemo win, Riven/Fiora lose), so no inversion here
+        out.append({"champ": opp, "g": games, "wr": wins / games, "gd15": gold / games,
                     "share": games / total if total else 0})
     out.sort(key=lambda x: -x["wr"])
     return {"champ": champ, "role": role, "tier": tier, "patches": used, "games": total, "rows": out}
