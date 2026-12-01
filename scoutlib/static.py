@@ -19,6 +19,7 @@ QUEUES = {
     400: "Normal draft",
     430: "Normal blind",
     490: "Quickplay",
+    0: "Custom",
 }
 LEAGUE_QUEUES = {
     "RANKED_SOLO_5x5": "SoloQ",

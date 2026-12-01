@@ -55,7 +55,7 @@ def run(params: dict, progress: Progress) -> dict:
     progress.log("Botlane, premades et games en stack…")
     bot = team.botlane(raw["players"], static)
     prem = team.premades(raw["players"], raw["summaries"])
-    stack = team.stack_games(raw["players"], raw["summaries"], static)
+    stack = team.stack_games(raw["players"], {**raw["summaries"], **raw.get("team_summaries", {})}, static)
 
     sm = {"enabled": False}
     depth = params.get("smurf", "normal")

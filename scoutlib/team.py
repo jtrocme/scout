@@ -180,16 +180,22 @@ def stack_games(players: dict, summaries: dict, static: Static) -> dict | None:
     for s, t, _ in games:
         bans.update(s["teams"][t]["bans"])
 
-    # champions reserved to stack games
+    # champions reserved to stack games (stack games include normals and customs,
+    # which are not in the player's records: count them from the summaries)
     reserved = []
     for role, p in players.items():
-        stack_ids = {s["id"] for s, t, m in games if any(x["puuid"] == p["puuid"] for x in m)}
-        inside = Counter(r["champ"] for r in p["records"] if r["match"] in stack_ids)
+        inside, champ_wins = Counter(), Counter()
+        stack_ids = set()
+        for s, t, m in games:
+            me = next((x for x in m if x["puuid"] == p["puuid"]), None)
+            if me:
+                stack_ids.add(s["id"])
+                inside[me["champ"]] += 1
+                champ_wins[me["champ"]] += me["win"]
         outside = Counter(r["champ"] for r in p["records"] if r["match"] not in stack_ids)
         for c, g in inside.items():
             if g >= 2 and outside[c] <= 1:
-                w = sum(1 for r in p["records"] if r["match"] in stack_ids and r["champ"] == c and r["win"])
-                reserved.append({"champ": c, "player": p["name"], "g": g, "w": w, "outside": outside[c]})
+                reserved.append({"champ": c, "player": p["name"], "g": g, "w": champ_wins[c], "outside": outside[c]})
     reserved.sort(key=lambda x: -x["g"])
 
     cls_us, cls_them = Counter(), Counter()
