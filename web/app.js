@@ -36,7 +36,8 @@
 
   // ---------- static lookups ----------
   const champInfo = (id) => (R && R.static.champs[id]) || [String(id), "?", []];
-  const champImg = (id, cls = "ic") => (id == null ? "" : `<img class="${cls}" src="${DD}/${R.static.version}/img/champion/${champInfo(id)[0]}.png" alt="" loading="lazy">`);
+  const champImgLazy = (id, cls = "ic") => (id == null ? "" : `<img class="${cls}" src="${DD}/${R.static.version}/img/champion/${champInfo(id)[0]}.png" alt="" loading="lazy">`);
+  const champImg = champImgLazy;
   const champ = (id, cls) => (id == null ? "–" : `<span class="champ">${champImg(id, cls)}${esc(champInfo(id)[1])}</span>`);
   const champN = (id, n) => `<span class="champ">${champImg(id, "ic sm")}${esc(champInfo(id)[1])}<span class="x">×${n}</span></span>`;
   const itemName = (id) => (R.static.items[id] || id);
@@ -1008,156 +1009,311 @@
   }
 
   // =====================================================================
-  // Draft against a scouted team
+  // Draft simulator against a scouted team (engine: draft.js, in a worker)
   // =====================================================================
   const TIER_FR = [["emerald_plus", "Émeraude+"], ["platinum_plus", "Platine+"], ["diamond_plus", "Diamant+"], ["master_plus", "Master+"], ["all", "Tous rangs"]];
-  const COUNTERS = {}; // "champ|role|tier" -> promise of /api/counters
-  const MIN_SHARE = 0.004; // ignore matchups seen in < 0.4 % of the lane's games (noise)
+  const STYLE_FR = ["Engage", "Peel", "Poke"];
+  const WEIGHT_FR = [["lane", "Matchups de lane"], ["syn", "Synergies"], ["comfort", "Niveau des joueurs"], ["style", "Style de compo"]];
+  const DRAFT_DATA = {}; // tier -> promise of /api/draft/data
+  let draftWorker = null;
+  let workerTier = null; // tier whose data the worker holds
 
   const fold = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  const pts = (logOdds) => `${signed(logOdds * 25, 1)}${NB}pts`; // log-odds near 50 % -> points of win rate
+
+  function loadDraftData(tier) {
+    DRAFT_DATA[tier] = DRAFT_DATA[tier] || (async () => {
+      for (;;) {
+        const d = await api(`/api/draft/data?tier=${tier}`);
+        if (d.ready) return d;
+        const el = document.getElementById("draft-wait");
+        if (el) el.textContent = `Lecture des stats u.gg : ${d.done} / ${d.total || "…"} fichiers (une fois par patch, ~1 min)…`;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    })().catch((e) => { delete DRAFT_DATA[tier]; throw e; });
+    return DRAFT_DATA[tier];
+  }
 
   async function renderDraftPicker() {
     const list = await api("/api/reports");
     $app.innerHTML = `<div class="folder" style="max-width:860px"><h1>Draft</h1>
-      <p class="legend">Choisis l'équipe adverse (un rapport existant). Pour chaque rôle, indique ton pick : les counters que <b>ce joueur-là</b> peut sortir en réponse s'affichent, avec ses stats dessus.</p>
+      <p class="legend">Choisis l'équipe adverse (un rapport existant). Le simulateur joue une draft complète des deux côtés, puis tu verrouilles des bans ou des picks et tout le reste s'adapte.</p>
       ${list.length ? `<ul>${list.map((r) => `<li><a href="#/draft/${encodeURIComponent(r.file)}"><div class="t">${esc(r.team)}</div>
         <div class="s">${r.generated ? dateLong(r.generated) : ""} · ${esc((r.region || "").toUpperCase())} · ${esc((r.players || []).join(", "))}</div></a></li>`).join("")}</ul>`
         : `<p class="empty">Aucun rapport : lance d'abord une analyse de l'équipe adverse.</p>`}</div>`;
   }
 
   async function renderDraft(file) {
+    const E = window.DraftEngine;
     $app.innerHTML = `<p class="muted">Chargement…</p>`;
-    R = upgrade(await api(`/api/reports/${encodeURIComponent(file)}`));
-    const key = `draft:${file}`;
-    const st = Object.assign({ picks: {}, bans: [null, null, null, null, null], tier: "emerald_plus" }, store.get(key, {}));
+    const them = upgrade(await api(`/api/reports/${encodeURIComponent(file)}`));
+    R = them;
+    const key = `draft2:${file}`;
+    const st = Object.assign({ us: null, side: 0, tier: "emerald_plus", target: null, weights: {}, locks: {}, sel: 6, fearless: [] }, store.get(key, {}));
+    st.weights = Object.assign({ lane: 1, syn: 1, comfort: 1, style: 1 }, st.weights);
     const save = () => store.set(key, st);
-    const byRole = Object.fromEntries(R.players.map((p) => [p.role, p]));
-    const smurfs = (role) => (R.smurfPlayers || []).filter((x) => x.smurfOf && x.smurfOf.role === role);
-    const champs = Object.entries(R.static.champs).map(([id, c]) => ({ id: +id, name: c[1], k: fold(c[1]), k2: fold(c[0]) })).sort((a, b) => a.name.localeCompare(b.name, "fr"));
-    const findChamp = (txt) => { const k = fold(txt); if (!k) return null; const c = champs.find((x) => x.k === k || x.k2 === k) || champs.filter((x) => x.k.startsWith(k)).sort((a, b) => a.k.length - b.k.length)[0]; return c ? c.id : null; };
+    const reports = (await api("/api/reports")).filter((r) => r.file !== file);
+    if (st.us && !reports.some((r) => r.file === st.us)) st.us = null;
+    const us = st.us ? await api(`/api/reports/${encodeURIComponent(st.us)}`) : null;
+
+    $app.innerHTML = `<p class="muted" id="draft-wait">Stats u.gg…</p>`;
+    let data;
+    try { data = await loadDraftData(st.tier); } catch (e) { $app.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+    if (!location.hash.startsWith("#/draft/")) return; // left the page meanwhile
+    // every champion, with the newest icons
+    R.static.version = data.version;
+    Object.entries(data.champs).forEach(([id, c]) => { if (!R.static.champs[id]) R.static.champs[id] = [c[0], c[1], []]; else R.static.champs[id] = [c[0], R.static.champs[id][1], R.static.champs[id][2]]; });
     const cname = (id) => champInfo(id)[1];
+    // the board is redrawn on every change: icons must not wait for lazy loading again
+    const champImg = (id, cls) => champImgLazy(id, cls).replace(' loading="lazy"', "");
+    const champ = (id, cls) => (id == null ? "–" : `<span class="champ">${champImg(id, cls)}${esc(cname(id))}</span>`);
+    const champs = Object.entries(data.champs).map(([id, c]) => ({ id: +id, name: c[1], k: fold(c[1]), k2: fold(c[0]) })).sort((a, b) => a.name.localeCompare(b.name, "fr"));
+    const findChamp = (txt) => { const k = fold(txt); if (!k) return null; const c = champs.find((x) => x.k === k || x.k2 === k) || champs.filter((x) => x.k.startsWith(k)).sort((a, b) => a.k.length - b.k.length)[0]; return c ? c.id : null; };
 
-    const picker = (attr, value, ph) => `<span class="cpick">${value != null ? champImg(value, "ic") : `<span class="ic"></span>`}<input ${attr} list="champlist" value="${value != null ? esc(cname(value)) : ""}" placeholder="${ph}" spellcheck="false"></span>`;
+    // sides: 0 = blue, 1 = red. `ours` is the side we play.
+    const ours = st.side, theirs = 1 - st.side;
+    const teamOf = (side) => (side === ours ? us : them);
+    const comfort = [E.comfortFromReport(teamOf(0)), E.comfortFromReport(teamOf(1))];
+    const sg = ours === 0 ? 1 : -1; // blue log-odds -> ours
+    const ourP = (blue) => E.expit(sg * blue);
+    const teamName = (side) => (side === ours ? (us ? us.team : "Nous") : them.team);
+    const sideFR = (side) => (side === 0 ? "bleu" : "rouge");
+    const who = (side) => (side === ours ? "nous" : "eux");
+    // "B2" = blue's 2nd ban (or pick)
+    const shortLabel = (i) => {
+      const s = E.ORDER[i];
+      const n = E.ORDER.slice(0, i + 1).filter((x) => x.kind === s.kind && x.side === s.side).length;
+      return `${s.side ? "R" : "B"}${n}`;
+    };
+    const stepLabel = (i) => `${E.ORDER[i].kind === "ban" ? "Ban" : "Pick"} ${shortLabel(i)} (${who(E.ORDER[i].side)})`;
+    const PHASES = [["Bans 1", 0, 6], ["Picks 1", 6, 12], ["Bans 2", 12, 16], ["Picks 2", 16, 20]];
+    const ORDER_TXT = E.ORDER.map((s, i) => `${s.kind === "ban" ? "ban" : "pick"} ${shortLabel(i)}`).join(" · ");
+    const styleOver = () => store.get("draftStyles", {});
+    const styleOf = (id) => styleOver()[id] || (data.champs[id] && data.champs[id][2]) || [1, 1, 1];
 
-    $app.innerHTML = `<div class="draft">
-      <div class="kicker"><a href="#/r/${encodeURIComponent(file)}">← rapport ${esc(R.team)}</a> · <a href="#/draft">autre équipe</a></div>
-      <h1>Draft contre ${esc(R.team)}</h1>
-      <p class="legend">Pour chaque rôle, choisis ton pick : on liste les champions qui le contrent en lane (stats u.gg, deux derniers patchs, monde) en commençant par ceux que <b>ton vis-à-vis joue vraiment</b>, avec ses stats dessus.
-        WR counter = winrate du champion adverse contre ton pick. Les champions bannis ou déjà pris ne peuvent plus sortir.</p>
+    // what the player has done on a champion
+    const level = (side, role, id) => {
+      const c = comfort[side][role];
+      if (!c.player) return "";
+      const x = c.champs[id];
+      if (!x) return `<span class="lvl bad">jamais joué</span>`;
+      if (x.gRole) return `<span class="lvl ${x.gRole >= 10 ? "good" : ""}">${x.gRole}${NB}g${x.wr != null && x.g >= 5 ? ` · ${pct(x.wr)}` : ""}</span>`;
+      if (x.g) return `<span class="lvl">${x.g}${NB}g autre rôle</span>`;
+      return `<span class="lvl">${Math.round(x.pts / 1000)}k${NB}pts maîtrise</span>`;
+    };
+
+    $app.innerHTML = `<div class="draft2">
+      <div class="kicker"><a href="#/r/${encodeURIComponent(file)}">← rapport ${esc(them.team)}</a> · <a href="#/draft">autre équipe</a></div>
+      <h1>Draft contre ${esc(them.team)}</h1>
+      <p class="legend">Le simulateur fait drafter les deux équipes au mieux, <b>dans l'ordre du tournoi</b> (${ORDER_TXT}). À chaque étape il essaie les meilleures options, joue la suite de la draft pour chacune et garde celle qui finit le mieux.
+        Un pick fait avant le vis-à-vis est vu par l'adversaire, qui peut le contrer ensuite : les picks punissables attendent, les picks sûrs sortent tôt. Chaque côté connaît ses propres verrous à venir, pas ceux de l'autre.
+        Il compte les matchups de lane et les duos (u.gg, ${esc(data.patches.join(" + "))}), le niveau de chaque joueur sur ses champions (rapports) et le style de compo : <b>peel bat engage, poke bat peel, engage bat poke</b>.
+        Clique une étape pour voir les options et en verrouiller une : tout ce qui suit s'adapte.</p>
       <datalist id="champlist">${champs.map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist>
-      <div class="draft-top">
-        <div class="field"><span>Bans (5 max)</span>
-          <div class="bans">${st.bans.map((b, i) => picker(`data-ban="${i}"`, b, "Ban " + (i + 1))).join("")}</div>
-          ${R.teamBans.length ? `<div class="sec small">Bans conseillés : ${R.teamBans.slice(0, 6).map((b) => `<button class="linklike chipbtn" data-addban="${b.champ}" title="${esc(b.player)} · ${b.g} g · ${pct(b.wr)}">${champImg(b.champ, "ic sm")}${esc(cname(b.champ))}</button>`).join(" ")}</div>` : ""}
-        </div>
-        <label class="field"><span>Elo des stats de counter</span><select id="tier">${TIER_FR.map(([v, l]) => `<option value="${v}" ${v === st.tier ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-        <div class="field"><span>&nbsp;</span><button class="btn ghost" id="reset">Tout effacer</button></div>
+      <div class="draft-set">
+        <label class="field"><span>Notre équipe</span><select id="d-us"><option value="">Sans rapport (niveau neutre)</option>${reports.map((r) => `<option value="${esc(r.file)}" ${r.file === st.us ? "selected" : ""}>${esc(r.team)}</option>`).join("")}</select></label>
+        <div class="field"><span>Notre côté</span><div class="seg">${[0, 1].map((s) => `<button data-side="${s}" class="${s === ours ? "on" : ""} s${s}">${s ? "Rouge" : "Bleu"}</button>`).join("")}</div></div>
+        <label class="field"><span>Style visé</span><select id="d-target"><option value="">Au choix du simulateur</option>${STYLE_FR.map((s, k) => `<option value="${k}" ${st.target === k ? "selected" : ""}>${s}</option>`).join("")}</select></label>
+        <label class="field"><span>Elo des stats</span><select id="d-tier">${TIER_FR.map(([v, l]) => `<option value="${v}" ${v === st.tier ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <div class="field"><span>&nbsp;</span><button class="btn ghost" id="d-reset">Enlever les verrous</button></div>
       </div>
-      ${ROLES.map((r) => {
-        const p = byRole[r];
-        const subs = smurfs(r);
-        return `<section class="draft-role" id="d-${r}">
-          <div class="draft-head">
-            <div class="who"><div class="kicker">${ROLE_FR[r]}</div>
-              ${p ? `<b>${esc(p.name)}</b><span class="muted">#${esc(p.tag)}</span>${subs.map((x) => ` <span class="flag" title="compte secondaire probable">+ ${esc(x.name)}</span>`).join("")}` : `<span class="muted">pas de joueur à ce rôle</span>`}</div>
-            <label class="mine"><span class="muted small">Ton pick</span>${picker(`data-pick="${r}"`, st.picks[r], "Champion…")}</label>
-          </div>
-          <div class="draft-body" id="db-${r}"></div>
-        </section>`;
-      }).join("")}
+      <div class="weights">${WEIGHT_FR.map(([k, l]) => `<label><span>${l}</span><input type="range" min="0" max="2" step="0.1" value="${st.weights[k]}" data-w="${k}"><b id="w-${k}">×${num(st.weights[k])}</b></label>`).join("")}</div>
+      <div class="fearless"><span class="muted small">Fearless / bans en plus <span class="sec">(personne ne peut les prendre)</span></span>
+        <span id="d-fl"></span>
+        <span class="cpick"><span class="ic"></span><input id="d-fl-add" list="champlist" placeholder="Ajouter…" spellcheck="false"></span>
+        <button class="linklike" id="d-fl-game" title="Pour la game suivante d'une série fearless : les 10 picks de cette draft deviennent indisponibles et les verrous sont enlevés">+ les 10 picks de cette draft (game suivante)</button>
+        <button class="linklike" id="d-fl-clear">vider</button></div>
+      <div id="d-seq" class="dseq"></div>
+      <div id="d-board" class="dboard"></div>
+      <div id="d-detail" class="ddetail"></div>
+      <div id="d-analysis"></div>
     </div>`;
 
-    const unavailable = () => {
-      const s = new Map();
-      st.bans.forEach((b) => b != null && s.set(b, "banni"));
-      ROLES.forEach((r) => st.picks[r] != null && s.set(st.picks[r], "pris par toi"));
-      return s;
-    };
+    if (!draftWorker) draftWorker = new Worker("/web/draftworker.js");
+    let result = null, runId = 0, timer = null;
+    const opts = () => ({
+      weights: st.weights,
+      comfort,
+      target: ours === 0 ? [st.target, null] : [null, st.target],
+      styles: styleOver(),
+    });
+    function run() {
+      const id = ++runId;
+      const msg = { id, locks: st.locks, excluded: st.fearless, opts: opts() };
+      if (workerTier !== st.tier) { msg.data = data; workerTier = st.tier; }
+      $app.querySelector(".draft2").classList.add("busy");
+      draftWorker.onmessage = (e) => {
+        if (e.data.id !== runId) return;
+        const root = $app.querySelector(".draft2");
+        if (!root) return;
+        root.classList.remove("busy");
+        if (e.data.error) { document.getElementById("d-board").innerHTML = `<p class="err">${esc(e.data.error)}</p>`; return; }
+        result = e.data.result;
+        paint();
+      };
+      draftWorker.postMessage(msg);
+    }
+    const runSoon = () => { clearTimeout(timer); timer = setTimeout(run, 120); };
 
-    // his pool in this role (main + smurf accounts), one row per champion
-    const pool = (role) => {
-      const out = new Map();
-      [byRole[role], ...smurfs(role)].filter(Boolean).forEach((p) => {
-        p.champions.forEach((c) => {
-          const rg = (c.roles || {})[role] || 0;
-          if (!rg) return;
-          const o = out.get(c.champ) || { champ: c.champ, rg: 0, g: 0, w: 0, g30: 0, kda: c.kda, accounts: [] };
-          o.rg += rg; o.g += c.g; o.w += (c.wr || 0) * c.g; o.g30 += c.g30 || 0;
-          o.accounts.push(p.smurfOf ? p.name : "main");
-          out.set(c.champ, o);
-        });
+    function setLock(i, champ, role) {
+      if (st.fearless.includes(champ)) { alert(`${cname(champ)} est dans la liste fearless / bans en plus.`); return; }
+      // a champion can only be locked once, a role once per side
+      Object.keys(st.locks).forEach((j) => {
+        const l = st.locks[j];
+        if (+j === i) return;
+        if (l.champ === champ) delete st.locks[j];
+        else if (role != null && l.role === role && E.ORDER[j].kind === "pick" && E.ORDER[j].side === E.ORDER[i].side) l.role = null;
       });
-      out.forEach((o) => (o.wr = o.g ? o.w / o.g : null));
-      return out;
-    };
-
-    async function fill(role) {
-      const el = document.getElementById(`db-${role}`);
-      const mine = st.picks[role];
-      const p = byRole[role];
-      if (mine == null) { el.innerHTML = `<p class="empty">Choisis ton champion pour voir ses counters.</p>`; return; }
-      el.innerHTML = `<p class="muted small">Counters de ${esc(cname(mine))}…</p>`;
-      const ck = `${mine}|${role}|${st.tier}`;
-      COUNTERS[ck] = COUNTERS[ck] || api(`/api/counters?champ=${mine}&role=${role}&tier=${st.tier}`).catch((e) => { delete COUNTERS[ck]; throw e; });
-      let data;
-      try { data = await COUNTERS[ck]; } catch (e) { el.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
-      if (st.picks[role] !== mine) return; // changed while loading
-      const off = unavailable();
-      const rows = data.rows.filter((x) => x.share >= MIN_SHARE);
-      const byChamp = new Map(data.rows.map((x) => [x.champ, x]));
-      const his = pool(role);
-      const status = (c) => (off.has(c) ? `<span class="flag">${off.get(c)}</span>` : "");
-      const vsMe = p && (p.vsOppAll || []).find((x) => x.key === mine);
-
-      // his champions that beat my pick, most dangerous first
-      const theirs = [...his.values()].map((o) => ({ ...o, m: byChamp.get(o.champ) })).filter((o) => o.m && o.m.g >= 30);
-      const threats = theirs.filter((o) => o.m.wr > 0.5).sort((a, b) => (off.has(a.champ) - off.has(b.champ)) || (b.m.wr - 0.5) * Math.sqrt(b.rg) - (a.m.wr - 0.5) * Math.sqrt(a.rg));
-      const safe = theirs.filter((o) => o.m.wr <= 0.5).sort((a, b) => b.rg - a.rg).slice(0, 8);
-      const unknown = [...his.values()].filter((o) => !off.has(o.champ) && o.champ !== mine).filter((o) => !byChamp.get(o.champ) || byChamp.get(o.champ).g < 30).sort((a, b) => b.rg - a.rg);
-      const general = rows.filter((x) => !his.has(x.champ) && x.wr > 0.5).slice(0, 8);
-
-      const cwr = (x) => `<b class="${x.wr >= 0.53 ? "bad" : x.wr > 0.5 ? "" : "good"}">${pct(x.wr)}</b>`;
-      el.innerHTML = `
-        <p class="draft-line">${data.games ? `${esc(cname(mine))} ${ROLE_FR[role]} : <b>${data.games.toLocaleString("fr-FR")}</b> games analysées (${esc(data.patches.join(" + "))}, ${esc(TIER_FR.find((t) => t[0] === data.tier)[1])})` : `<span class="err">Aucune donnée u.gg pour ${esc(cname(mine))} ${ROLE_FR[role]}.</span>`}
-          ${p ? ` · ${esc(p.name)} contre ${esc(cname(mine))} : ${vsMe ? `<b>${vsMe.g}</b> g · ${wr(vsMe.wr, vsMe.g)}${vsMe.g ? ` · GD@15 <span class="${sgnCls(vsMe.gd15, 50)}">${signed(vsMe.gd15)}</span>` : ""}` : `<span class="muted">jamais affronté</span>`}` : ""}</p>
-        ${p ? `<div class="sub"><h3>Ses réponses possibles</h3><span class="muted">champions de son pool à ce rôle qui gagnent contre ${esc(cname(mine))}</span></div>
-          ${threats.length ? `<div class="tbl-wrap"><table><tr><th>Champion</th><th class="n">WR counter</th><th class="n">GD@15</th><th class="n">Échantillon</th><th class="n">Ses G au rôle</th><th class="n">Son WR</th><th class="n">KDA</th><th class="n">30 j</th><th></th></tr>
-            ${threats.map((o) => `<tr class="${off.has(o.champ) ? "gone" : ""}"><td>${champ(o.champ)}</td><td class="n">${cwr(o.m)}</td><td class="n ${sgnCls(-o.m.gd15, 100)}">${signed(o.m.gd15)}</td><td class="n sec">${o.m.g.toLocaleString("fr-FR")}</td>
-              <td class="n"><b>${o.rg}</b></td><td class="n">${wr(o.wr, o.g)}</td><td class="n">${num(o.kda, 2)}</td><td class="n">${o.g30 || `<span class="muted">0</span>`}</td>
-              <td>${status(o.champ)}${o.accounts.some((a) => a !== "main") ? ` <span class="sec">sur ${esc(o.accounts.filter((a) => a !== "main").join(", "))}</span>` : ""}</td></tr>`).join("")}</table></div>`
-            : `<p class="empty">Rien dans son pool ne contre ${esc(cname(mine))}.</p>`}
-          ${safe.length ? `<p class="caption">Dans son pool mais faibles contre ${esc(cname(mine))} : ${safe.map((o) => `${champImg(o.champ, "ic sm")}${esc(cname(o.champ))} <span class="good">${pct(o.m.wr)}</span> <span class="muted">(${o.rg} g)</span>`).join(" · ")}</p>` : ""}
-          ${unknown.length ? `<p class="caption">Trop peu de données de matchup : ${unknown.slice(0, 8).map((o) => `${esc(cname(o.champ))} (${o.rg} g)`).join(", ")}</p>` : ""}` : ""}
-        <div class="sub"><h3>Autres counters</h3><span class="muted">hors de son pool · au moins ${num(MIN_SHARE * 100)}${NB}% des games de la lane</span></div>
-        ${general.length ? `<div class="chips counters">${general.map((x) => `<span class="${off.has(x.champ) ? "gone" : ""}">${champ(x.champ, "ic sm")} ${cwr(x)} <span class="sec">${signed(x.gd15)} or</span>${status(x.champ)}</span>`).join("")}</div>` : `<p class="empty">–</p>`}`;
+      st.locks[i] = { champ, role: E.ORDER[i].kind === "pick" ? role : null };
+      save(); run();
     }
 
-    const fillAll = () => ROLES.forEach(fill);
-    const setIcon = (input, id) => {
-      const holder = input.parentElement;
-      holder.firstElementChild.outerHTML = id != null ? champImg(id, "ic") : `<span class="ic"></span>`;
-      if (id != null) input.value = cname(id);
-      input.classList.toggle("bad-input", id == null && !!input.value.trim());
+    // ---------- painting ----------
+    function paint() {
+      const S = result.steps;
+      const b = result.breakdown;
+      const p = ourP(b.total);
+      const stepOf = (side, role) => S.find((s) => s.kind === "pick" && s.side === side && s.role === role);
+      const bansOf = (side) => S.filter((s) => s.kind === "ban" && s.side === side);
+      const slot = (s, side, role) => {
+        if (!s || s.champ == null) return `<div class="dslot empty"></div>`;
+        const vs = stepOf(1 - side, role);
+        const timing = vs && vs.champ != null ? (vs.i > s.i ? `<span class="tm blind" title="pris avant son vis-à-vis : l'adversaire a pu le contrer">à l'aveugle</span>` : `<span class="tm counter" title="pris après son vis-à-vis (${esc(cname(vs.champ))})">en réponse</span>`) : "";
+        return `<button class="dslot ${s.i === st.sel ? "sel" : ""}" data-step="${s.i}">
+          ${champImg(s.champ, "ic lg")}<span class="nm"><b>${esc(cname(s.champ))}</b>${s.locked ? ` <span class="lock" title="verrouillé">●</span>` : ""}
+          <span class="sub2">${esc(stepLabel(s.i))} ${timing}${comfort[side][E.ROLES[role]].player ? ` · ${esc(comfort[side][E.ROLES[role]].player)}` : ""} ${level(side, E.ROLES[role], s.champ)}</span></span></button>`;
+      };
+      const head = (side) => `<div class="dteam s${side} ${side === ours ? "us" : ""}"><div class="kicker">Côté ${sideFR(side)} · ${who(side)}</div>
+        <div class="tn">${esc(teamName(side))}</div><div class="pc">${pct(side === ours ? p : 1 - p)}</div>
+        <div class="dbans">${bansOf(side).map((s) => `<button class="dban ${s.i === st.sel ? "sel" : ""} ${s.locked ? "locked" : ""}" data-step="${s.i}" title="${esc(stepLabel(s.i))} : ${esc(cname(s.champ))}">${champImg(s.champ, "ic")}</button>`).join("")}</div></div>`;
+      document.getElementById("d-board").innerHTML = `
+        ${head(0)}<div class="dmid"><div class="kicker">Lane · notre WR</div></div>${head(1)}
+        ${E.ROLES.map((role, ri) => {
+          const l = b.lanes[ri];
+          const lw = l.lane == null ? null : E.expit(sg * l.lane);
+          return `${slot(stepOf(0, ri), 0, ri)}
+            <div class="dmid"><span class="rl">${ROLE_FR[role]}</span>${lw == null ? "" : `<b class="${lw >= 0.52 ? "good" : lw <= 0.48 ? "bad" : ""}">${pct(lw)}</b><span class="sec">${l.games ? l.games.toLocaleString("fr-FR") + NB + "g" : "peu de données"}</span>`}</div>
+            ${slot(stepOf(1, ri), 1, ri)}`;
+        }).join("")}`;
+
+      const cell = (s) => `<button class="dstep s${s.side} ${s.side === ours ? "us" : ""} ${s.kind} ${s.i === st.sel ? "sel" : ""} ${s.locked ? "locked" : ""}" data-step="${s.i}" title="${s.i + 1}. ${esc(stepLabel(s.i))}${s.champ != null ? " : " + esc(cname(s.champ)) : ""} · notre WR projeté">
+        <span class="lb"><i>${s.i + 1}</i> ${shortLabel(s.i)}</span>${s.champ != null ? champImg(s.champ, "ic") : `<span class="ic"></span>`}<span class="pr">${s.final == null ? "" : pct(ourP(s.final))}</span></button>`;
+      document.getElementById("d-seq").innerHTML = PHASES.map(([name, a, z]) => `<div class="dphase" style="flex:${z - a}"><div class="kicker">${name}</div><div class="cells">${S.slice(a, z).map(cell).join("")}</div></div>`).join("");
+      document.getElementById("d-fl").innerHTML = st.fearless.map((c) => `<span class="flc">${champImg(c, "ic sm")}${esc(cname(c))} <button class="linklike" data-flrm="${c}" title="retirer">×</button></span>`).join("");
+      $app.querySelectorAll("[data-flrm]").forEach((x) => (x.onclick = () => { st.fearless = st.fearless.filter((c) => c !== +x.dataset.flrm); save(); run(); }));
+
+      paintDetail();
+      paintAnalysis(b, p);
+      $app.querySelectorAll("[data-step]").forEach((el) => (el.onclick = () => { st.sel = +el.dataset.step; save(); paint(); document.getElementById("d-detail").scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
+    }
+
+    function paintDetail() {
+      const s = result.steps[st.sel];
+      const el = document.getElementById("d-detail");
+      if (!s) { el.innerHTML = ""; return; }
+      const pick = s.kind === "pick";
+      const opp = 1 - s.side;
+      const lock = st.locks[s.i];
+      const best = s.alts.reduce((m, a) => (m == null || sg * (s.side === ours ? 1 : -1) * (a.final - m.final) > 0 ? a : m), null);
+      const rows = s.alts.map((a) => {
+        const chosen = a.champ === s.champ && a.role === s.role;
+        const face = pick ? a.picks[opp][a.role] : null;
+        return `<tr class="${chosen ? "chosen" : ""}"><td>${champ(a.champ)}</td>
+          ${pick ? `<td>${ROLE_FR[E.ROLES[a.role]]}</td><td>${face != null && face >= 0 ? champ(face, "ic sm") : "–"}</td><td>${level(s.side, E.ROLES[a.role], a.champ) || `<span class="muted">–</span>`}</td>` : ""}
+          <td class="n"><b>${pct(ourP(a.final))}</b></td><td class="n sec">${a === best ? "meilleure" : pts(sg * (a.final - best.final))}</td>
+          <td>${chosen ? `<span class="muted small">${s.locked ? "verrouillé" : "choisi"}</span>` : `<button class="linklike" data-take="${a.champ}" data-role="${pick ? a.role : ""}">prendre</button>`}</td></tr>`;
+      }).join("");
+      const sty = pick && s.champ != null ? styleOf(s.champ) : null;
+      el.innerHTML = `<div class="dd-head"><h3>${esc(stepLabel(s.i))}</h3><span class="muted">étape ${s.i + 1}/20 · côté ${sideFR(s.side)} · ${s.locked ? "verrouillée" : "choisie par le simulateur"}</span></div>
+        <div class="dd-ctl">
+          <span class="cpick">${champImg(lock ? lock.champ : null, "ic") || `<span class="ic"></span>`}<input id="dd-champ" list="champlist" value="${lock ? esc(cname(lock.champ)) : ""}" placeholder="${s.kind === "ban" ? "Bannir…" : "Imposer un champion…"}" spellcheck="false"></span>
+          ${pick ? `<select id="dd-role"><option value="">rôle auto</option>${E.ROLES.map((r, ri) => `<option value="${ri}" ${lock && lock.role === ri ? "selected" : ""}>${ROLE_FR[r]}</option>`).join("")}</select>` : ""}
+          ${lock ? `<button class="btn ghost" id="dd-free">Laisser le simulateur choisir</button>` : ""}
+        </div>
+        ${s.kind === "ban" && them.teamBans && them.teamBans.length && s.side === ours ? `<p class="caption">Bans conseillés par le rapport : ${them.teamBans.slice(0, 6).map((x) => `<button class="linklike chipbtn" data-take="${x.champ}" data-role="" title="${esc(x.player)} · ${x.g} g · ${pct(x.wr)}">${champImg(x.champ, "ic sm")}${esc(cname(x.champ))}</button>`).join(" ")}</p>` : ""}
+        <div class="sub"><h3>Options étudiées</h3><span class="muted">chacune jouée jusqu'au bout de la draft · notre WR final${pick ? " · « face à » = le vis-à-vis qu'elle reçoit dans ce scénario" : ""}</span></div>
+        <div class="tbl-wrap"><table class="dalts"><tr><th>Champion</th>${pick ? "<th>Rôle</th><th>Face à</th><th>Niveau du joueur</th>" : ""}<th class="n">Notre WR</th><th class="n">Écart</th><th></th></tr>${rows}</table></div>
+        ${sty ? `<div class="dd-style"><span class="muted small">Style de ${esc(cname(s.champ))} (0–5)${styleOver()[s.champ] ? " · modifié" : ""} :</span>
+          ${STYLE_FR.map((n, k) => `<label>${n} <input type="number" min="0" max="5" step="1" value="${sty[k]}" data-sty="${k}"></label>`).join("")}
+          ${styleOver()[s.champ] ? `<button class="linklike" id="dd-sty-reset">par défaut</button>` : ""}</div>` : ""}`;
+
+      const inp = document.getElementById("dd-champ");
+      const roleSel = document.getElementById("dd-role");
+      const roleVal = () => (roleSel && roleSel.value !== "" ? +roleSel.value : null);
+      inp.onchange = () => {
+        const id = findChamp(inp.value);
+        if (id == null) { inp.classList.add("bad-input"); return; }
+        setLock(s.i, id, roleVal());
+      };
+      if (roleSel) roleSel.onchange = () => { const l = st.locks[s.i]; setLock(s.i, l ? l.champ : s.champ, roleVal()); };
+      const free = document.getElementById("dd-free");
+      if (free) free.onclick = () => { delete st.locks[s.i]; save(); run(); };
+      el.querySelectorAll("[data-take]").forEach((x) => (x.onclick = () => setLock(s.i, +x.dataset.take, x.dataset.role === "" ? null : +x.dataset.role)));
+      el.querySelectorAll("[data-sty]").forEach((x) => (x.onchange = () => {
+        const o = styleOver();
+        const v = styleOf(s.champ).slice();
+        v[+x.dataset.sty] = Math.max(0, Math.min(5, Math.round(+x.value || 0)));
+        o[s.champ] = v; store.set("draftStyles", o); run();
+      }));
+      const rs = document.getElementById("dd-sty-reset");
+      if (rs) rs.onclick = () => { const o = styleOver(); delete o[s.champ]; store.set("draftStyles", o); run(); };
+    }
+
+    function paintAnalysis(b, p) {
+      const T = b.totals;
+      const st0 = b.style;
+      const mine = ours === 0 ? st0.blue : st0.red, other = ours === 0 ? st0.red : st0.blue;
+      const mMain = st0.main[ours], oMain = st0.main[theirs];
+      const beats = (x, y) => (x === 1 && y === 0) || (x === 2 && y === 1) || (x === 0 && y === 2);
+      const verdict = mMain === oMain ? `Même style des deux côtés (${STYLE_FR[mMain]}) : le triangle ne départage presque pas.`
+        : beats(mMain, oMain) ? `Notre ${STYLE_FR[mMain]} bat leur ${STYLE_FR[oMain]}.` : `Leur ${STYLE_FR[oMain]} bat notre ${STYLE_FR[mMain]}.`;
+      const bars = (s, cls) => STYLE_FR.map((n, k) => `<div class="sbar"><span>${n}</span><i class="${cls}" style="width:${Math.round(s[k] * 100)}%"></i><em>${num(s[k] * 5, 1)}</em></div>`).join("");
+      const syn = (side) => b.syn[side].filter((x) => x.value != null).map((x) => `<li>${champImg(x.a, "ic sm")}${esc(cname(x.a))} + ${champImg(x.b, "ic sm")}${esc(cname(x.b))} <span class="${x.value > 0.03 ? "good" : x.value < -0.03 ? "bad" : "sec"}">${pts(x.value)}</span></li>`).join("");
+      const part = (l, v) => `<tr><td>${l}</td><td class="n"><b class="${sg * v > 0.01 ? "good" : sg * v < -0.01 ? "bad" : ""}">${pts(sg * v)}</b></td></tr>`;
+      document.getElementById("d-analysis").innerHTML = `
+        <div class="sub"><h3>Pourquoi ${pct(p)}</h3><span class="muted">contribution de chaque critère à notre win rate (points autour de 50${NB}%)</span></div>
+        <div class="dgrid">
+          <table class="dparts">${part("Matchups de lane", T.lane)}${part("Niveau des joueurs", T.comfort)}${part("Synergies (duos)", T.syn)}${part("Style de compo", T.style)}
+            <tr class="tot"><td>Total</td><td class="n"><b>${pct(p)}</b></td></tr></table>
+          <div class="dstyles">
+            <div><div class="kicker">${esc(teamName(ours))} · ${STYLE_FR[mMain]}${st.target != null ? " (visé)" : ""}</div>${bars(mine, "us")}</div>
+            <div><div class="kicker">${esc(teamName(theirs))} · ${STYLE_FR[oMain]}</div>${bars(other, "them")}</div>
+            <p class="caption">${verdict} Triangle ${pts(sg * st0.tri)}, engagement dans un style ${pts(sg * st0.ident)}. Moyenne des 5 champions, sur 5.</p>
+          </div>
+        </div>
+        <div class="dgrid">
+          <div><div class="sub"><h3>Nos duos</h3></div><ul class="dsyn">${syn(ours) || `<li class="muted">–</li>`}</ul></div>
+          <div><div class="sub"><h3>Leurs duos</h3></div><ul class="dsyn">${syn(theirs) || `<li class="muted">–</li>`}</ul></div>
+        </div>
+        ${us ? "" : `<p class="caption"><b>Pas de rapport pour notre équipe</b> : nos joueurs sont supposés moyennement à l'aise sur tout. Choisis notre rapport en haut pour compter leur vrai niveau.</p>`}
+        <p class="caption">Duos u.gg : top–jungle, mid–jungle, jungle–support, ADC–support, comparés à ce que les deux champions font chacun de leur côté. Niveau des joueurs : games sur le champion au rôle (main + smurfs), sinon dans un autre rôle ou maîtrise ; un champion jamais joué coûte environ 9${NB}points.</p>`;
+    }
+
+    // ---------- settings ----------
+    document.getElementById("d-us").onchange = (e) => { st.us = e.target.value || null; save(); renderDraft(file); };
+    $app.querySelectorAll("[data-side]").forEach((b) => (b.onclick = () => { st.side = +b.dataset.side; save(); renderDraft(file); }));
+    document.getElementById("d-target").onchange = (e) => { st.target = e.target.value === "" ? null : +e.target.value; save(); run(); };
+    document.getElementById("d-tier").onchange = (e) => { st.tier = e.target.value; save(); renderDraft(file); };
+    document.getElementById("d-reset").onclick = () => { st.locks = {}; save(); run(); };
+    const addFearless = (ids) => {
+      ids.forEach((c) => { if (c != null && c >= 0 && !st.fearless.includes(c)) st.fearless.push(c); });
+      Object.keys(st.locks).forEach((j) => { if (st.fearless.includes(st.locks[j].champ)) delete st.locks[j]; });
+      save(); run();
     };
-    $app.querySelectorAll("[data-pick]").forEach((inp) => (inp.onchange = () => {
-      const id = findChamp(inp.value);
-      st.picks[inp.dataset.pick] = id; save(); setIcon(inp, id); fillAll();
+    const flIn = document.getElementById("d-fl-add");
+    flIn.onchange = () => { const id = findChamp(flIn.value); if (id == null) { flIn.classList.add("bad-input"); return; } flIn.value = ""; flIn.classList.remove("bad-input"); addFearless([id]); };
+    document.getElementById("d-fl-game").onclick = () => {
+      if (!result) return;
+      st.locks = {};
+      addFearless([...result.picks[0], ...result.picks[1]]);
+    };
+    document.getElementById("d-fl-clear").onclick = () => { st.fearless = []; save(); run(); };
+    $app.querySelectorAll("[data-w]").forEach((r) => (r.oninput = () => {
+      st.weights[r.dataset.w] = +r.value;
+      document.getElementById(`w-${r.dataset.w}`).textContent = "×" + num(+r.value);
+      save(); runSoon();
     }));
-    $app.querySelectorAll("[data-ban]").forEach((inp) => (inp.onchange = () => {
-      const id = findChamp(inp.value);
-      st.bans[+inp.dataset.ban] = id; save(); setIcon(inp, id); fillAll();
-    }));
-    $app.querySelectorAll("[data-addban]").forEach((b) => (b.onclick = () => {
-      const id = +b.dataset.addban;
-      if (st.bans.includes(id)) return;
-      const i = st.bans.findIndex((x) => x == null);
-      if (i < 0) { alert("Déjà 5 bans."); return; }
-      st.bans[i] = id; save();
-      setIcon($app.querySelector(`[data-ban="${i}"]`), id); fillAll();
-    }));
-    document.getElementById("tier").onchange = (e) => { st.tier = e.target.value; save(); fillAll(); };
-    document.getElementById("reset").onclick = () => { if (confirm("Effacer picks et bans ?")) { store.set(key, {}); renderDraft(file); } };
-    fillAll();
+    run();
   }
 
   route();

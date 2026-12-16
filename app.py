@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -13,10 +14,12 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, request, send_from_directory
 
 from scoutlib import counters, report
+from scoutlib.static import get_static
 from scoutlib.collect import Progress
 from scoutlib.riot import RiotClient, RiotError, load_key
 
 WEB = Path(__file__).resolve().parent / "web"
+STYLES = Path(__file__).resolve().parent / "scoutlib" / "styles.json"
 app = Flask(__name__, static_folder=None)
 JOBS: dict[str, dict] = {}
 
@@ -111,20 +114,24 @@ def job(job_id):
     return jsonify({**j, "elapsed": round(time.time() - j["started"])})
 
 
-@app.get("/api/counters")
-def counters_route():
-    """Lane matchups of one champion (u.gg), for the draft helper."""
+@app.get("/api/draft/data")
+def draft_data():
+    """Everything the draft simulator needs for one elo: u.gg matchups and duos
+    for every champion, the champion list and their comp styles.
+    {"ready": false, "done", "total"} while the u.gg files are being read."""
     try:
-        champ = int(request.args.get("champ", ""))
-    except ValueError:
-        return jsonify({"error": "Champion invalide."}), 400
-    role = request.args.get("role", "")
-    if role not in counters.ROLE_ID:
-        return jsonify({"error": "Rôle invalide."}), 400
-    try:
-        return jsonify(counters.matchups(champ, role, request.args.get("tier", "emerald_plus")))
+        data = counters.matrix(request.args.get("tier", "emerald_plus"))
     except Exception as e:
-        return jsonify({"error": f"Counters indisponibles : {e}"}), 502
+        return jsonify({"error": f"Données u.gg indisponibles : {e}"}), 502
+    if data is None:
+        b = counters.BUILD
+        if b["error"]:
+            return jsonify({"error": b["error"]}), 502
+        return jsonify({"ready": False, "done": b["done"], "total": b["total"]})
+    st = get_static()
+    styles = json.loads(STYLES.read_text(encoding="utf-8"))["champs"]
+    champs = {c["id"]: [c["key"], c["name"], styles.get(c["key"])] for c in st.champs.values()}
+    return jsonify({"ready": True, "version": st.version, "champs": champs, **data})
 
 
 @app.get("/api/reports")

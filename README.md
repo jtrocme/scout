@@ -99,19 +99,59 @@ Menu « Face à face » : choisir deux rapports existants (par exemple ta propre
 ## Draft
 
 Menu « Draft » (ou bouton « Draft contre eux » dans un rapport) : choisir
-l'équipe adverse, puis pour chaque rôle ton pick et jusqu'à 5 bans. Pour chaque
-pick :
-- les champions **du pool de ton vis-à-vis** (main + smurfs détectés) qui
-  gagnent contre ton pick en lane, avec le WR du counter, l'écart d'or à 15 min
-  et ses stats à lui dessus (games au rôle, WR, KDA, games sur 30 jours) ;
-- son historique personnel contre ton champion ;
-- les autres counters fréquents hors de son pool.
-Les champions bannis ou déjà pris par toi sont grisés. Picks et bans sont
-gardés dans le navigateur, par rapport.
+l'équipe adverse. Le simulateur joue une **draft de tournoi complète** des deux
+côtés, chaque équipe cherchant la meilleure draft pour elle, dans l'ordre :
 
-Données de counter : fichiers de matchups publics de u.gg (ranked solo, monde,
-deux derniers patchs fusionnés, elo au choix), mis en cache dans `cache/ugg`.
-Aucune requête à l'API Riot.
+| Phase   | Ordre |
+|---------|-------|
+| Bans 1  | B1 R1 B2 R2 B3 R3 |
+| Picks 1 | B1 · R1 R2 · B2 B3 · R3 |
+| Bans 2  | R4 B4 R5 B5 |
+| Picks 2 | R4 · B4 B5 · R5 |
+
+Ce qu'il compte (tout en log-odds, additionné) :
+- **Matchups de lane** : WR u.gg de chaque champion contre son vis-à-vis,
+  ramené vers ce que prédisent les WR des deux champions quand il y a peu de games.
+- **Synergies** : les duos u.gg (top–jungle, mid–jungle, jungle–support,
+  ADC–support), comparés à ce que les deux champions font chacun de leur côté.
+- **Niveau des joueurs** : games du joueur sur le champion au rôle (main +
+  smurfs), sinon dans un autre rôle ou en maîtrise. Un champion jamais joué
+  coûte ~9 points. Sans rapport pour une équipe, ses joueurs sont supposés
+  moyennement à l'aise sur tout.
+- **Style de compo** : chaque champion est noté engage / peel / poke sur 5
+  (`scoutlib/styles.json`, modifiable à la main ou champion par champion dans la
+  page). Peel bat engage, poke bat peel, engage bat poke ; une équipe qui
+  s'engage dans un style gagne un bonus. On peut imposer notre style visé.
+
+Comment il drafte : à chaque étape il prend les meilleures options, joue la
+suite de la draft (les deux côtés en glouton) pour chacune et garde celle qui
+finit le mieux. Un pick dont l'adversaire n'a pas encore pris le rôle est jugé
+contre les réponses qui lui restent : les picks sûrs sortent en premier, les
+counters en dernier. Chaque côté connaît ses propres verrous à venir (son
+plan), jamais ceux de l'autre : il les découvre au moment où ils sont pris.
+Dans le tableau, chaque pick est marqué « à l'aveugle » (pris avant son
+vis-à-vis) ou « en réponse ».
+
+**Fearless / bans en plus** : une liste de champions que personne ne peut
+prendre, en plus des 10 bans. Pour une série fearless, « + les 10 picks de
+cette draft » ajoute les picks de la draft affichée et enlève les verrous :
+c'est la game suivante.
+
+Dans la page :
+- choisir le rapport de **notre équipe** (pour notre niveau), notre côté, l'elo
+  des stats, le style visé et le poids de chaque critère ;
+- cliquer une étape (bandeau des 20 étapes, bans ou picks) : options étudiées
+  avec notre WR final pour chacune, le vis-à-vis qu'elle reçoit dans ce
+  scénario et le niveau du joueur ; **prendre** une option ou taper un champion
+  la verrouille (rôle auto ou imposé), et tout ce qui suit s'adapte aussitôt ;
+- « Pourquoi xx % » : contribution de chaque critère, styles des deux équipes,
+  duos.
+Réglages et verrous sont gardés dans le navigateur, par rapport.
+
+Données : fichiers publics de u.gg (`matchups` et `champion_duos`, ranked solo,
+monde, deux derniers patchs fusionnés), lus pour tous les champions une fois
+par patch (~1 min la première fois), puis une table par elo dans
+`cache/ugg/matrix`. Aucune requête à l'API Riot.
 
 ## Détection de smurfs
 
@@ -157,8 +197,10 @@ scoutlib/extract.py une game -> stats d'un joueur (match + timeline)
 scoutlib/player.py  agrégats par joueur
 scoutlib/team.py    botlane, premades, games en stack
 scoutlib/smurf.py   comptes secondaires
-scoutlib/counters.py matchups de lane (u.gg) pour la draft
+scoutlib/counters.py matchups et duos u.gg pour la draft
+scoutlib/styles.json style de compo de chaque champion (engage/peel/poke)
 scoutlib/insights.py signaux (indicateurs qui ressortent)
 scoutlib/report.py  orchestration, sauvegarde du rapport
 web/                interface (HTML/CSS/JS sans build)
+web/draft.js        simulateur de draft (sans DOM, tourne dans draftworker.js)
 ```
