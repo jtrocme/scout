@@ -127,8 +127,16 @@ Comment il drafte : à chaque étape il prend les meilleures options, joue la
 suite de la draft (les deux côtés en glouton) pour chacune et garde celle qui
 finit le mieux. Un pick dont l'adversaire n'a pas encore pris le rôle est jugé
 contre les réponses qui lui restent : les picks sûrs sortent en premier, les
-counters en dernier. Chaque côté connaît ses propres verrous à venir (son
-plan), jamais ceux de l'autre : il les découvre au moment où ils sont pris.
+counters en dernier.
+
+La draft est une ligne : chaque étape décide avec ce qui a déjà été joué, et
+rien d'autre. Un verrou (« ils ont pris ça » pendant une vraie draft, ou « moi
+je prendrais ça ici ») remplace seulement la décision de son étape : ce qui
+vient avant ne bouge jamais, ce qui vient après s'adapte. Si le passé rend un
+verrou impossible (champion déjà banni ou pris plus tôt), il n'est pas
+appliqué : l'étape est marquée « ! » et le panneau dit à quelle étape le
+champion est parti.
+
 Dans le tableau, chaque pick est marqué « à l'aveugle » (pris avant son
 vis-à-vis) ou « en réponse ».
 

@@ -257,11 +257,11 @@
   // Greedy choices (used to play the rest of a draft out)
   // -------------------------------------------------------------------
   // calls visit(champion, role, score for that side) for every pick `side` could make now
-  function scanPicks(M, S, side, onlyChamp, blockedRoles, visit) {
+  function scanPicks(M, S, side, onlyChamp, visit) {
     const sign = side === 0 ? 1 : -1;
     const one = onlyChamp != null ? [onlyChamp] : null;
     for (let ri = 0; ri < 5; ri++) {
-      if (S.picks[side][ri] >= 0 || (blockedRoles && blockedRoles[ri] > 0)) continue;
+      if (S.picks[side][ri] >= 0) continue;
       const list = one || M.cands[ri];
       for (let k = 0; k < list.length; k++) {
         const c = list[k];
@@ -272,23 +272,23 @@
       }
     }
   }
-  function pickOptions(M, S, side, onlyChamp, blockedRoles) {
+  function pickOptions(M, S, side, onlyChamp) {
     const out = [];
-    scanPicks(M, S, side, onlyChamp, blockedRoles, (champ, role, value) => out.push({ champ, role, value }));
+    scanPicks(M, S, side, onlyChamp, (champ, role, value) => out.push({ champ, role, value }));
     return out.sort((x, y) => y.value - x.value);
   }
-  function bestPick(M, S, side, onlyChamp, blockedRoles) {
+  function bestPick(M, S, side, onlyChamp) {
     let best = null;
-    scanPicks(M, S, side, onlyChamp, blockedRoles, (champ, role, value) => {
+    scanPicks(M, S, side, onlyChamp, (champ, role, value) => {
       if (!best || value > best.value) best = { champ, role, value };
     });
     return best;
   }
   // what `side` should ban: the champion the other side would miss the most
   // (its value minus their next best in the same role), plus a little for raw strength
-  function banOptions(M, S, side, blocked, onlyBest) {
+  function banOptions(M, S, side, onlyBest) {
     const byRole = [[], [], [], [], []]; // top 3 per role, best first
-    scanPicks(M, S, 1 - side, null, blocked[1 - side], (champ, role, value) => {
+    scanPicks(M, S, 1 - side, null, (champ, role, value) => {
       const l = byRole[role];
       if (l.length === 3 && value <= l[2].value) return;
       l.push({ champ, value });
@@ -315,35 +315,16 @@
     S.step++;
   }
 
-  // Locks: a champion locked at a later step is off-limits until then, and so
-  // is a role locked for a later pick. ctx.blocked counts those roles per side.
-  function release(S, ctx, i) {
-    const l = ctx.locks[i];
-    if (!l) return;
-    S.used[l.champ] = 0;
-    if (ORDER[i].kind === "pick" && l.role != null) ctx.blocked[ORDER[i].side][l.role]--;
+  // the greedy choice at S.step, or null
+  function greedy(M, S) {
+    const step = ORDER[S.step];
+    if (step.kind === "ban") return banOptions(M, S, step.side, true);
+    return bestPick(M, S, step.side, null);
   }
-  // the options at S.step (after release), best first
-  function options(M, S, ctx) {
-    const step = ORDER[S.step], lock = ctx.locks[S.step];
-    if (step.kind === "ban") return lock ? [{ champ: lock.champ, role: null, value: 0 }] : banOptions(M, S, step.side, ctx.blocked);
-    if (lock && lock.role != null && S.picks[step.side][lock.role] < 0) return [{ champ: lock.champ, role: lock.role, value: 0 }];
-    let o = pickOptions(M, S, step.side, lock ? lock.champ : null, ctx.blocked[step.side]);
-    if (!o.length) o = pickOptions(M, S, step.side, lock ? lock.champ : null, null); // locks contradict each other
-    return o;
-  }
-  // the greedy choice at S.step (after release), or null
-  function greedy(M, S, ctx) {
-    const step = ORDER[S.step], lock = ctx.locks[S.step];
-    if (lock && (step.kind === "ban" || (lock.role != null && S.picks[step.side][lock.role] < 0))) return lock;
-    if (step.kind === "ban") return banOptions(M, S, step.side, ctx.blocked, true);
-    const only = lock ? lock.champ : null;
-    return bestPick(M, S, step.side, only, ctx.blocked[step.side]) || bestPick(M, S, step.side, only, null);
-  }
-  function playOut(M, S, ctx) {
+  // the rest of the draft, both sides greedy, knowing only what has been played
+  function playOut(M, S) {
     while (S.step < ORDER.length) {
-      release(S, ctx, S.step);
-      const o = greedy(M, S, ctx);
+      const o = greedy(M, S);
       if (!o) { S.step++; continue; }
       apply(S, ORDER[S.step], o.champ, o.role);
     }
@@ -358,36 +339,22 @@
       Returns every step with the chosen action, the options played out (final
       blue log-odds for each) and the final draft with its score broken down.
 
-      Order matters: when a side weighs its options, it knows its own later
-      locks (its plan) but not the other side's: those it has to discover when
-      they are picked, like in a real draft. */
+      The draft is a line: each step decides with what has already been played
+      and nothing else. A lock only replaces the decision at its own step ("they
+      took this" or "I'd take this here"), so it never changes an earlier step.
+      A lock that the past has made impossible (champion already taken or
+      banned) is not applied and comes back as `conflict`. */
   function simulate(M, locks, excluded, onStep) {
     locks = locks || {};
     const S = newState(M);
     (excluded || []).forEach((c) => { if (c < M.N) S.used[c] = 1; });
-    const ctx = { locks, blocked: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]] };
-    Object.entries(locks).forEach(([i, l]) => {
-      S.used[l.champ] = 1;
-      if (ORDER[i].kind === "pick" && l.role != null) ctx.blocked[ORDER[i].side][l.role]++;
-    });
     const K = M.o.candidates;
     const steps = [];
+    const takenAt = new Map(); // champion -> step that took or banned it
     for (let i = 0; i < ORDER.length; i++) {
       const step = ORDER[i];
       const sign = step.side === 0 ? 1 : -1;
-      release(S, ctx, i);
-      const lock = locks[i];
-      // what this side knows: its own later locks only
-      const mine = {};
-      Object.keys(locks).forEach((j) => { if (+j > i && ORDER[j].side === step.side) mine[j] = locks[j]; });
-      const view = () => {
-        const b = [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]];
-        b[step.side] = ctx.blocked[step.side].slice();
-        return b;
-      };
-      // a locked step is still compared with what the simulator would have done
-      const opts = options(M, S, { locks: {}, blocked: view() });
-      const forced = lock ? options(M, S, ctx)[0] : null;
+      const opts = step.kind === "ban" ? banOptions(M, S, step.side) : pickOptions(M, S, step.side, null);
       let short;
       if (step.kind === "ban") short = opts.slice(0, K);
       else { // the best options, at least one per open role, at most three per role
@@ -399,6 +366,18 @@
           short.push(x); perRole.set(x.role, n + 1);
         }
       }
+      // the lock, if the past still allows it; it is compared with the free options
+      const lock = locks[i];
+      let forced = null, conflict = null;
+      if (lock) {
+        if (S.used[lock.champ]) conflict = { reason: takenAt.has(lock.champ) ? "taken" : "excluded", step: takenAt.get(lock.champ) };
+        else if (step.kind === "ban") forced = { champ: lock.champ, role: null };
+        else if (lock.role != null && S.picks[step.side][lock.role] < 0) forced = { champ: lock.champ, role: lock.role };
+        else {
+          forced = pickOptions(M, S, step.side, lock.champ)[0] || null; // best open role
+          if (lock.role != null) conflict = { reason: "role" };
+        }
+      }
       if (forced) {
         const k = short.findIndex((x) => x.champ === forced.champ && x.role === forced.role);
         if (k >= 0) short.splice(k, 1);
@@ -407,15 +386,15 @@
       const tried = short.map((x) => {
         const T = cloneState(S);
         apply(T, step, x.champ, x.role);
-        const final = playOut(M, T, { locks: mine, blocked: view() });
-        return { champ: x.champ, role: x.role, final, picks: T.picks };
+        return { champ: x.champ, role: x.role, final: playOut(M, T), picks: T.picks };
       });
-      if (!tried.length) { S.step++; steps.push({ i, kind: step.kind, side: step.side, champ: null, role: null, locked: !!lock, final: null, alts: [] }); continue; }
-      const best = tried[0]; // the locked option, if any
+      if (!tried.length) { S.step++; steps.push({ i, kind: step.kind, side: step.side, champ: null, role: null, locked: false, conflict, final: null, alts: [] }); continue; }
+      const chosen = forced ? tried[0] : null;
       tried.sort((x, y) => sign * (y.final - x.final));
-      const best2 = forced ? best : tried[0];
-      apply(S, step, best2.champ, best2.role);
-      const rec = { i, kind: step.kind, side: step.side, champ: best2.champ, role: best2.role, locked: !!lock, final: best2.final, alts: tried };
+      const best = chosen || tried[0];
+      apply(S, step, best.champ, best.role);
+      takenAt.set(best.champ, i);
+      const rec = { i, kind: step.kind, side: step.side, champ: best.champ, role: best.role, locked: !!forced, conflict, final: best.final, alts: tried };
       steps.push(rec);
       if (onStep) onStep(rec);
     }

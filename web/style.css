@@ -366,6 +366,8 @@ td.win { font-weight: 700; color: var(--good); }
 .dstep .lb i { font-style: normal; font-weight: 400; color: var(--muted); }
 .dstep.locked .lb::before { content: "● "; }
 .dstep .pr { color: var(--ink); }
+.dstep.conflict { outline: 2px dashed var(--bad); }
+.dstep.conflict .lb::before { content: "! "; color: var(--bad); }
 .dstep.sel { background: var(--mark-soft); outline: 2px solid var(--mark); }
 
 .ddetail { margin-top: 18px; border: 1px solid var(--rule); background: var(--card); padding: 12px 16px 14px; }

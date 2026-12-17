@@ -1106,7 +1106,7 @@
       <div class="kicker"><a href="#/r/${encodeURIComponent(file)}">← rapport ${esc(them.team)}</a> · <a href="#/draft">autre équipe</a></div>
       <h1>Draft contre ${esc(them.team)}</h1>
       <p class="legend">Le simulateur fait drafter les deux équipes au mieux, <b>dans l'ordre du tournoi</b> (${ORDER_TXT}). À chaque étape il essaie les meilleures options, joue la suite de la draft pour chacune et garde celle qui finit le mieux.
-        Un pick fait avant le vis-à-vis est vu par l'adversaire, qui peut le contrer ensuite : les picks punissables attendent, les picks sûrs sortent tôt. Chaque côté connaît ses propres verrous à venir, pas ceux de l'autre.
+        Un pick fait avant le vis-à-vis est vu par l'adversaire, qui peut le contrer ensuite : les picks punissables attendent, les picks sûrs sortent tôt. La draft est une ligne : chaque étape décide avec ce qui a déjà été joué, rien d'autre. Un verrou (« ils ont pris ça » ou « moi je prendrais ça ici ») ne remplace que son étape et ne change jamais ce qui vient avant.
         Il compte les matchups de lane et les duos (u.gg, ${esc(data.patches.join(" + "))}), le niveau de chaque joueur sur ses champions (rapports) et le style de compo : <b>peel bat engage, poke bat peel, engage bat poke</b>.
         Clique une étape pour voir les options et en verrouiller une : tout ce qui suit s'adapte.</p>
       <datalist id="champlist">${champs.map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist>
@@ -1157,13 +1157,8 @@
 
     function setLock(i, champ, role) {
       if (st.fearless.includes(champ)) { alert(`${cname(champ)} est dans la liste fearless / bans en plus.`); return; }
-      // a champion can only be locked once, a role once per side
-      Object.keys(st.locks).forEach((j) => {
-        const l = st.locks[j];
-        if (+j === i) return;
-        if (l.champ === champ) delete st.locks[j];
-        else if (role != null && l.role === role && E.ORDER[j].kind === "pick" && E.ORDER[j].side === E.ORDER[i].side) l.role = null;
-      });
+      // a champion is locked at one step only: locking it here moves it
+      Object.keys(st.locks).forEach((j) => { if (+j !== i && st.locks[j].champ === champ) delete st.locks[j]; });
       st.locks[i] = { champ, role: E.ORDER[i].kind === "pick" ? role : null };
       save(); run();
     }
@@ -1196,7 +1191,7 @@
             ${slot(stepOf(1, ri), 1, ri)}`;
         }).join("")}`;
 
-      const cell = (s) => `<button class="dstep s${s.side} ${s.side === ours ? "us" : ""} ${s.kind} ${s.i === st.sel ? "sel" : ""} ${s.locked ? "locked" : ""}" data-step="${s.i}" title="${s.i + 1}. ${esc(stepLabel(s.i))}${s.champ != null ? " : " + esc(cname(s.champ)) : ""} · notre WR projeté">
+      const cell = (s) => `<button class="dstep s${s.side} ${s.side === ours ? "us" : ""} ${s.kind} ${s.i === st.sel ? "sel" : ""} ${s.locked ? "locked" : ""} ${s.conflict && st.locks[s.i] ? "conflict" : ""}" data-step="${s.i}" title="${s.i + 1}. ${esc(stepLabel(s.i))}${s.conflict && st.locks[s.i] ? " · verrou impossible" : ""}${s.champ != null ? " : " + esc(cname(s.champ)) : ""} · notre WR projeté">
         <span class="lb"><i>${s.i + 1}</i> ${shortLabel(s.i)}</span>${s.champ != null ? champImg(s.champ, "ic") : `<span class="ic"></span>`}<span class="pr">${s.final == null ? "" : pct(ourP(s.final))}</span></button>`;
       document.getElementById("d-seq").innerHTML = PHASES.map(([name, a, z]) => `<div class="dphase" style="flex:${z - a}"><div class="kicker">${name}</div><div class="cells">${S.slice(a, z).map(cell).join("")}</div></div>`).join("");
       document.getElementById("d-fl").innerHTML = st.fearless.map((c) => `<span class="flc">${champImg(c, "ic sm")}${esc(cname(c))} <button class="linklike" data-flrm="${c}" title="retirer">×</button></span>`).join("");
@@ -1205,6 +1200,16 @@
       paintDetail();
       paintAnalysis(b, p);
       $app.querySelectorAll("[data-step]").forEach((el) => (el.onclick = () => { st.sel = +el.dataset.step; save(); paint(); document.getElementById("d-detail").scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
+    }
+
+    // why a lock could not be applied as asked (the past decided otherwise)
+    function conflictText(s) {
+      const c = s.conflict, l = st.locks[s.i];
+      if (!c || !l) return "";
+      if (c.reason === "taken") return `Verrou impossible : ${esc(cname(l.champ))} a déjà été ${E.ORDER[c.step].kind === "ban" ? "banni" : "pris"} à l'étape ${c.step + 1} (${esc(stepLabel(c.step))}). Cette étape est jouée par le simulateur ; verrouille aussi l'étape ${c.step + 1} si ce n'est pas ce qui s'est passé.`;
+      if (c.reason === "excluded") return `Verrou impossible : ${esc(cname(l.champ))} est dans la liste fearless / bans en plus.`;
+      if (c.reason === "role") return `${ROLE_FR[E.ROLES[l.role]]} déjà pris par ce côté : ${esc(cname(l.champ))} joue ${ROLE_FR[E.ROLES[s.role]]}.`;
+      return "";
     }
 
     function paintDetail() {
@@ -1225,6 +1230,7 @@
       }).join("");
       const sty = pick && s.champ != null ? styleOf(s.champ) : null;
       el.innerHTML = `<div class="dd-head"><h3>${esc(stepLabel(s.i))}</h3><span class="muted">étape ${s.i + 1}/20 · côté ${sideFR(s.side)} · ${s.locked ? "verrouillée" : "choisie par le simulateur"}</span></div>
+        ${conflictText(s) ? `<p class="err">${conflictText(s)}</p>` : ""}
         <div class="dd-ctl">
           <span class="cpick">${champImg(lock ? lock.champ : null, "ic") || `<span class="ic"></span>`}<input id="dd-champ" list="champlist" value="${lock ? esc(cname(lock.champ)) : ""}" placeholder="${s.kind === "ban" ? "Bannir…" : "Imposer un champion…"}" spellcheck="false"></span>
           ${pick ? `<select id="dd-role"><option value="">rôle auto</option>${E.ROLES.map((r, ri) => `<option value="${ri}" ${lock && lock.role === ri ? "selected" : ""}>${ROLE_FR[r]}</option>`).join("")}</select>` : ""}
