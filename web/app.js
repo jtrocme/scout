@@ -1013,18 +1013,21 @@
   // =====================================================================
   const TIER_FR = [["emerald_plus", "Émeraude+"], ["platinum_plus", "Platine+"], ["diamond_plus", "Diamant+"], ["master_plus", "Master+"], ["all", "Tous rangs"]];
   const STYLE_FR = ["Engage", "Peel", "Poke"];
-  const WEIGHT_FR = [["lane", "Matchups de lane"], ["syn", "Synergies"], ["comfort", "Niveau des joueurs"], ["style", "Style de compo"]];
+  const TEMPO_FR = [["early", "Early : gagner vite"], ["even", "Régulier"], ["late", "Late : scaler"]];
+  const WEIGHT_FR = [["lane", "Matchups de lane"], ["syn", "Synergies"], ["team", "Contres hors lane"], ["comfort", "Niveau des joueurs"]];
   const DRAFT_DATA = {}; // tier -> promise of /api/draft/data
   let draftWorker = null;
   let workerTier = null; // tier whose data the worker holds
+  let draftRun = 0; // last simulation asked for
 
   const fold = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]/gi, "").toLowerCase();
   const pts = (logOdds) => `${signed(logOdds * 25, 1)}${NB}pts`; // log-odds near 50 % -> points of win rate
 
-  function loadDraftData(tier) {
+  function loadDraftData(tier, retry) {
     DRAFT_DATA[tier] = DRAFT_DATA[tier] || (async () => {
-      for (;;) {
-        const d = await api(`/api/draft/data?tier=${tier}`);
+      for (let first = true; ; first = false) {
+        const d = await api(`/api/draft/data?tier=${tier}${retry && first ? "&retry=1" : ""}`);
+        if (d.ready && !d.team) throw new Error("Scout a été mis à jour : ferme sa fenêtre et relance-le.");
         if (d.ready) return d;
         const el = document.getElementById("draft-wait");
         if (el) el.textContent = `Lecture des stats u.gg : ${d.done} / ${d.total || "…"} fichiers (une fois par patch, ~1 min)…`;
@@ -1037,20 +1040,20 @@
   async function renderDraftPicker() {
     const list = await api("/api/reports");
     $app.innerHTML = `<div class="folder" style="max-width:860px"><h1>Draft</h1>
-      <p class="legend">Choisis l'équipe adverse (un rapport existant). Le simulateur joue une draft complète des deux côtés, puis tu verrouilles des bans ou des picks et tout le reste s'adapte.</p>
+      <p class="legend">Choisis l'équipe adverse (un rapport existant). Le simulateur joue une draft complète des deux côtés, puis tu entres les bans et les picks au fur et à mesure et la suite s'adapte.</p>
       ${list.length ? `<ul>${list.map((r) => `<li><a href="#/draft/${encodeURIComponent(r.file)}"><div class="t">${esc(r.team)}</div>
         <div class="s">${r.generated ? dateLong(r.generated) : ""} · ${esc((r.region || "").toUpperCase())} · ${esc((r.players || []).join(", "))}</div></a></li>`).join("")}</ul>`
         : `<p class="empty">Aucun rapport : lance d'abord une analyse de l'équipe adverse.</p>`}</div>`;
   }
 
-  async function renderDraft(file) {
+  async function renderDraft(file, retry) {
     const E = window.DraftEngine;
     $app.innerHTML = `<p class="muted">Chargement…</p>`;
     const them = upgrade(await api(`/api/reports/${encodeURIComponent(file)}`));
     R = them;
     const key = `draft2:${file}`;
-    const st = Object.assign({ us: null, side: 0, tier: "emerald_plus", target: null, weights: {}, locks: {}, sel: 6, fearless: [] }, store.get(key, {}));
-    st.weights = Object.assign({ lane: 1, syn: 1, comfort: 1, style: 1 }, st.weights);
+    const st = Object.assign({ us: null, side: 0, tier: "emerald_plus", target: null, tempo: null, weights: {}, realPools: true, locks: {}, sel: 0, fearless: [] }, store.get(key, {}));
+    st.weights = Object.assign({}, E.DEFAULTS.weights, st.weights);
     const save = () => store.set(key, st);
     const reports = (await api("/api/reports")).filter((r) => r.file !== file);
     if (st.us && !reports.some((r) => r.file === st.us)) st.us = null;
@@ -1058,7 +1061,11 @@
 
     $app.innerHTML = `<p class="muted" id="draft-wait">Stats u.gg…</p>`;
     let data;
-    try { data = await loadDraftData(st.tier); } catch (e) { $app.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+    try { data = await loadDraftData(st.tier, retry); } catch (e) {
+      $app.innerHTML = `<p class="err">${esc(e.message)}</p><button class="btn" id="draft-retry">Réessayer</button>`;
+      document.getElementById("draft-retry").onclick = () => renderDraft(file, true);
+      return;
+    }
     if (!location.hash.startsWith("#/draft/")) return; // left the page meanwhile
     // every champion, with the newest icons
     R.static.version = data.version;
@@ -1068,7 +1075,6 @@
     const champImg = (id, cls) => champImgLazy(id, cls).replace(' loading="lazy"', "");
     const champ = (id, cls) => (id == null ? "–" : `<span class="champ">${champImg(id, cls)}${esc(cname(id))}</span>`);
     const champs = Object.entries(data.champs).map(([id, c]) => ({ id: +id, name: c[1], k: fold(c[1]), k2: fold(c[0]) })).sort((a, b) => a.name.localeCompare(b.name, "fr"));
-    const findChamp = (txt) => { const k = fold(txt); if (!k) return null; const c = champs.find((x) => x.k === k || x.k2 === k) || champs.filter((x) => x.k.startsWith(k)).sort((a, b) => a.k.length - b.k.length)[0]; return c ? c.id : null; };
 
     // sides: 0 = blue, 1 = red. `ours` is the side we play.
     const ours = st.side, theirs = 1 - st.side;
@@ -1090,64 +1096,111 @@
     const ORDER_TXT = E.ORDER.map((s, i) => `${s.kind === "ban" ? "ban" : "pick"} ${shortLabel(i)}`).join(" · ");
     const styleOver = () => store.get("draftStyles", {});
     const styleOf = (id) => styleOver()[id] || (data.champs[id] && data.champs[id][2]) || [1, 1, 1];
+    // how much a champion is played in a role on u.gg, and how often a lane was seen
+    const roleGames = (ri, id) => { const c = data.roles[E.ROLES[ri]].champs[id]; return c ? c[1] : 0; };
+    const roleShare = (ri, id) => roleGames(ri, id) / (data.roles[E.ROLES[ri]].games || 1);
+    const laneSeen = (ri, a, b) => { const c = data.roles[E.ROLES[ri]].champs[a]; return (c && c[2][b] && c[2][b][1]) || 0; };
+    const tempoMark = (ri, id) => {
+      const v = ((data.team.scaling[data.champs[id][0]] || [])[ri] || 0) / 1000 / E.TEMPO;
+      return Math.abs(v) < 0.8 ? "" : `<span class="tempo" title="${v > 0 ? "meilleur quand la game dure" : "meilleur quand la game est courte"}">${v > 0 ? "late" : "early"}</span>`;
+    };
+    const THIN = 200; // under this many games a lane win rate is mostly a guess
+    const thin = (g) => (g < THIN ? `<span class="lvl" title="${g} games u.gg : le win rate de ce matchup est surtout estimé">peu de données</span>` : "");
 
     // what the player has done on a champion
     const level = (side, role, id) => {
       const c = comfort[side][role];
       if (!c.player) return "";
       const x = c.champs[id];
-      if (!x) return `<span class="lvl bad">jamais joué</span>`;
+      if (!x) return c.complete ? `<span class="lvl bad">jamais joué</span>` : `<span class="lvl" title="Pas dans ses games ni dans ses meilleures maîtrises. Rafraîchis le rapport pour toutes les maîtrises.">aucune trace</span>`;
       if (x.gRole) return `<span class="lvl ${x.gRole >= 10 ? "good" : ""}">${x.gRole}${NB}g${x.wr != null && x.g >= 5 ? ` · ${pct(x.wr)}` : ""}</span>`;
       if (x.g) return `<span class="lvl">${x.g}${NB}g autre rôle</span>`;
-      return `<span class="lvl">${Math.round(x.pts / 1000)}k${NB}pts maîtrise</span>`;
+      return `<span class="lvl">${x.pts < 1000 ? "&lt;1" : Math.round(x.pts / 1000)}k${NB}pts maîtrise</span>`;
     };
+
+    const notes = [];
+    if (data.missing) notes.push(`${data.missing} fichiers u.gg manquent : quelques matchups sont estimés. Nouvel essai automatique dans quelques minutes.`);
+    const partial = [us, them].filter((t) => t && (t.players || []).some((p) => !p.masteryAll));
+    if (partial.length) notes.push(`Rapport ${partial.map((t) => `<b>${esc(t.team)}</b>`).join(" et ")} fait avant la mise à jour : seules les meilleures maîtrises de chaque joueur sont connues. Rafraîchis-le pour toutes les avoir.`);
+    if (!us) notes.push(`Pas de rapport pour notre équipe : nos joueurs sont supposés moyens, sur les champions populaires. Choisis notre rapport pour compter leur vrai niveau.`);
 
     $app.innerHTML = `<div class="draft2">
       <div class="kicker"><a href="#/r/${encodeURIComponent(file)}">← rapport ${esc(them.team)}</a> · <a href="#/draft">autre équipe</a></div>
       <h1>Draft contre ${esc(them.team)}</h1>
-      <p class="legend">Le simulateur fait drafter les deux équipes au mieux, <b>dans l'ordre du tournoi</b> (${ORDER_TXT}). À chaque étape il essaie les meilleures options, joue la suite de la draft pour chacune et garde celle qui finit le mieux.
-        Un pick fait avant le vis-à-vis est vu par l'adversaire, qui peut le contrer ensuite : les picks punissables attendent, les picks sûrs sortent tôt. La draft est une ligne : chaque étape décide avec ce qui a déjà été joué, rien d'autre. Un verrou (« ils ont pris ça » ou « moi je prendrais ça ici ») ne remplace que son étape et ne change jamais ce qui vient avant.
-        Il compte les matchups de lane et les duos (u.gg, ${esc(data.patches.join(" + "))}), le niveau de chaque joueur sur ses champions (rapports) et le style de compo : <b>peel bat engage, poke bat peel, engage bat poke</b>.
-        Clique une étape pour voir les options et en verrouiller une : tout ce qui suit s'adapte.</p>
-      <datalist id="champlist">${champs.map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist>
       <div class="draft-set">
         <label class="field"><span>Notre équipe</span><select id="d-us"><option value="">Sans rapport (niveau neutre)</option>${reports.map((r) => `<option value="${esc(r.file)}" ${r.file === st.us ? "selected" : ""}>${esc(r.team)}</option>`).join("")}</select></label>
         <div class="field"><span>Notre côté</span><div class="seg">${[0, 1].map((s) => `<button data-side="${s}" class="${s === ours ? "on" : ""} s${s}">${s ? "Rouge" : "Bleu"}</button>`).join("")}</div></div>
-        <label class="field"><span>Style visé</span><select id="d-target"><option value="">Au choix du simulateur</option>${STYLE_FR.map((s, k) => `<option value="${k}" ${st.target === k ? "selected" : ""}>${s}</option>`).join("")}</select></label>
+        <label class="field"><span>Plan de jeu : rythme</span><select id="d-tempo"><option value="">Au choix</option>${TEMPO_FR.map(([k, l]) => `<option value="${k}" ${st.tempo === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <label class="field"><span>Plan de jeu : style</span><select id="d-target"><option value="">Au choix</option>${STYLE_FR.map((s, k) => `<option value="${k}" ${st.target === k ? "selected" : ""}>${s}</option>`).join("")}</select></label>
         <label class="field"><span>Elo des stats</span><select id="d-tier">${TIER_FR.map(([v, l]) => `<option value="${v}" ${v === st.tier ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-        <div class="field"><span>&nbsp;</span><button class="btn ghost" id="d-reset">Enlever les verrous</button></div>
       </div>
-      <div class="weights">${WEIGHT_FR.map(([k, l]) => `<label><span>${l}</span><input type="range" min="0" max="2" step="0.1" value="${st.weights[k]}" data-w="${k}"><b id="w-${k}">×${num(st.weights[k])}</b></label>`).join("")}</div>
-      <div class="fearless"><span class="muted small">Fearless / bans en plus <span class="sec">(personne ne peut les prendre)</span></span>
-        <span id="d-fl"></span>
-        <span class="cpick"><span class="ic"></span><input id="d-fl-add" list="champlist" placeholder="Ajouter…" spellcheck="false"></span>
-        <button class="linklike" id="d-fl-game" title="Pour la game suivante d'une série fearless : les 10 picks de cette draft deviennent indisponibles et les verrous sont enlevés">+ les 10 picks de cette draft (game suivante)</button>
-        <button class="linklike" id="d-fl-clear">vider</button></div>
+      <details class="dmore" id="d-more"><summary>Réglages et fearless<span id="d-fl-n"></span></summary>
+        <div class="weights">${WEIGHT_FR.map(([k, l]) => `<label><span>${l}</span><input type="range" min="0" max="2" step="0.1" value="${st.weights[k]}" data-w="${k}"><b id="w-${k}">×${num(st.weights[k])}</b></label>`).join("")}</div>
+        <label class="dcheck"><input type="checkbox" id="d-real" ${st.realPools ? "checked" : ""}> Les joueurs prennent surtout ce qu'ils jouent vraiment <span class="muted small">(décoché : chacun peut prendre le meilleur champion sur le papier)</span></label>
+        <div class="fearless"><span class="muted small">Fearless / bans en plus <span class="sec">(personne ne peut les prendre)</span></span>
+          <span id="d-fl"></span>
+          <button class="linklike" id="d-fl-pick">+ ajouter des champions</button>
+          <button class="linklike" id="d-fl-game" title="Pour la game suivante d'une série fearless : les 10 picks de cette draft deviennent indisponibles et la draft repart de zéro">+ les 10 picks de cette draft (game suivante)</button>
+          <button class="linklike" id="d-fl-clear">vider</button></div>
+      </details>
+      <details class="dmore"><summary>Comment ça marche</summary>
+        <p class="legend">Les deux équipes draftent <b>dans l'ordre du tournoi</b> (${ORDER_TXT}). À chaque étape, le simulateur essaie les meilleures options et joue plusieurs suites possibles de la draft pour chacune ; le win rate affiché est leur moyenne. Les options trop proches pour être départagées sont marquées « équivalente » : choisis selon tes joueurs.</p>
+        <p class="legend">Un pick fait avant le vis-à-vis peut être contré ensuite, et c'est compté. Chaque étape décide avec ce qui a déjà été joué, rien d'autre : entrer un champion ne change jamais ce qui vient avant.</p>
+        <p class="legend">Le win rate compte les matchups de lane et les duos (u.gg, ${esc(data.patches.join(" + "))}), les contres entre champions qui ne sont pas face à face (appris sur ${num(data.team.games / 1e6)} millions de games ranked) et le niveau des joueurs (rapports). La draft seule prédit peu le vainqueur : 2 ou 3 points d'écart, c'est presque égal.</p>
+        <p class="legend">Le <b>plan de jeu</b> oriente nos picks : un rythme (gagner tôt ou scaler) et un style (peel bat engage, poke bat peel, engage bat poke). Il ne change pas le calcul du win rate ; la page dit combien il coûte.</p>
+      </details>
+      ${notes.map((n) => `<p class="caption dnote">${n}</p>`).join("")}
+      <div id="d-err"></div>
+      <div class="dbar"><span id="d-now"></span>
+        <span class="acts"><button class="btn ghost" id="d-undo" title="Ctrl+Z">Annuler</button><button class="btn ghost" id="d-reset">Recommencer</button></span></div>
+      <p class="caption" id="d-cost"></p>
       <div id="d-seq" class="dseq"></div>
+      <div class="dkey"><span class="k real"></span> joué <span class="k pred"></span> prévu par le simulateur</div>
+      <div class="dwork">
+        <div id="d-detail" class="ddetail"></div>
+        <div class="dgridbox">
+          <div class="dg-head"><b id="dg-for"></b>
+            <input id="dg-q" placeholder="Chercher, puis Entrée" spellcheck="false" autocomplete="off" aria-label="Chercher un champion"></div>
+          <div class="dg-roles"><button data-gr="" class="on">Tous</button>${E.ROLES.map((r, ri) => `<button data-gr="${ri}">${ROLE_FR[r]}</button>`).join("")}</div>
+          <p class="err small" id="dg-msg" hidden></p>
+          <div class="dg-list">${champs.map((c) => `<button data-c="${c.id}" title="${esc(c.name)}" aria-label="${esc(c.name)}">${champImgLazy(c.id, "ic")}</button>`).join("")}</div>
+        </div>
+      </div>
       <div id="d-board" class="dboard"></div>
-      <div id="d-detail" class="ddetail"></div>
       <div id="d-analysis"></div>
     </div>`;
+    const $ = (id) => document.getElementById(id);
+    const root = $app.querySelector(".draft2");
 
-    if (!draftWorker) draftWorker = new Worker("/web/draftworker.js");
-    let result = null, runId = 0, timer = null;
+    // ---------- simulation (in the worker) ----------
+    let result = null, timer = null;
+    const plan = () => (st.target == null && !st.tempo ? null : { style: st.target, tempo: st.tempo });
     const opts = () => ({
       weights: st.weights,
+      realPools: st.realPools,
       comfort,
-      target: ours === 0 ? [st.target, null] : [null, st.target],
+      plan: ours === 0 ? [plan(), null] : [null, plan()],
       styles: styleOver(),
     });
+    const fail = (msg) => {
+      root.classList.remove("busy");
+      $("d-err").innerHTML = `<p class="err">Le simulateur s'est arrêté : ${esc(msg)} <button class="linklike" id="d-again">relancer</button></p>`;
+      $("d-again").onclick = () => { if (draftWorker) draftWorker.terminate(); draftWorker = null; run(); };
+    };
     function run() {
-      const id = ++runId;
+      if (!draftWorker) { draftWorker = new Worker("/web/draftworker.js"); workerTier = null; }
+      const id = ++draftRun; // shared by every draft page: an old answer is never shown
       const msg = { id, locks: st.locks, excluded: st.fearless, opts: opts() };
       if (workerTier !== st.tier) { msg.data = data; workerTier = st.tier; }
-      $app.querySelector(".draft2").classList.add("busy");
+      root.classList.add("busy");
+      $("d-cost").textContent = "";
+      draftWorker.onerror = (e) => { if (root.isConnected) fail(e.message || "erreur inconnue"); };
       draftWorker.onmessage = (e) => {
-        if (e.data.id !== runId) return;
-        const root = $app.querySelector(".draft2");
-        if (!root) return;
+        if (e.data.id !== draftRun || !root.isConnected) return;
+        if (e.data.error) { fail(e.data.error); return; }
+        if (e.data.free) { paintCost(e.data.free); return; } // same draft without our plan
         root.classList.remove("busy");
-        if (e.data.error) { document.getElementById("d-board").innerHTML = `<p class="err">${esc(e.data.error)}</p>`; return; }
+        $("d-err").innerHTML = "";
         result = e.data.result;
         paint();
       };
@@ -1155,168 +1208,328 @@
     }
     const runSoon = () => { clearTimeout(timer); timer = setTimeout(run, 120); };
 
-    function setLock(i, champ, role) {
-      if (st.fearless.includes(champ)) { alert(`${cname(champ)} est dans la liste fearless / bans en plus.`); return; }
-      // a champion is locked at one step only: locking it here moves it
-      Object.keys(st.locks).forEach((j) => { if (+j !== i && st.locks[j].champ === champ) delete st.locks[j]; });
-      st.locks[i] = { champ, role: E.ORDER[i].kind === "pick" ? role : null };
+    // ---------- changing the draft (all of it can be undone) ----------
+    const past = [];
+    const snapshot = () => JSON.stringify({ locks: st.locks, sel: st.sel, fearless: st.fearless });
+    function change(fn) {
+      const before = snapshot();
+      fn();
+      if (snapshot() !== before) past.push(before);
       save(); run();
+    }
+    function undo() {
+      if (!past.length) return;
+      Object.assign(st, JSON.parse(past.pop()));
+      save(); run();
+    }
+    const nextOpen = (from) => { for (let j = from; j < 20; j++) if (!st.locks[j]) return j; return null; };
+    // enter what was played at step i, then move on to the next open step
+    function play(i, id, role) {
+      change(() => {
+        // a champion is played at one step only: entering it here moves it
+        Object.keys(st.locks).forEach((j) => { if (+j !== i && st.locks[j].champ === id) delete st.locks[j]; });
+        st.locks[i] = { champ: id, role: E.ORDER[i].kind === "pick" ? role : null };
+        const n = nextOpen(i + 1);
+        if (n != null) st.sel = n;
+      });
+    }
+    // put step s's champion in another role; whoever was entered there takes its place
+    function setRole(s, role) {
+      change(() => {
+        const other = result.steps.find((x) => x.kind === "pick" && x.side === s.side && x.role === role && x.i !== s.i && x.locked);
+        if (other) st.locks[other.i] = { champ: other.champ, role: s.role };
+        st.locks[s.i] = { champ: s.champ, role };
+      });
+    }
+
+    // ---------- champion grid ----------
+    let gridRole = null, fearlessMode = false;
+    const grid = root.querySelector(".dg-list");
+    const query = $("dg-q");
+    const say = (t) => { $("dg-msg").hidden = !t; $("dg-msg").textContent = t || ""; };
+    // why a champion can't be entered at the selected step, or null
+    function blocked(id) {
+      if (st.fearless.includes(id)) return "fearless / ban en plus";
+      if (fearlessMode || !result) return null;
+      const t = result.steps.find((x) => x.champ === id && x.i < st.sel);
+      return t ? `déjà ${t.kind === "ban" ? "banni" : "pris"} à l'étape ${t.i + 1}` : null;
+    }
+    const matches = () => {
+      const k = fold(query.value);
+      return champs.filter((c) => (gridRole == null || roleShare(gridRole, c.id) >= E.DEFAULTS.minShare) && (!k || c.k.includes(k) || c.k2.includes(k)))
+        .sort((a, b) => (k ? (b.k.startsWith(k) || b.k2.startsWith(k)) - (a.k.startsWith(k) || a.k2.startsWith(k)) : 0));
+    };
+    function paintGrid() {
+      const show = new Set(matches().map((c) => c.id));
+      grid.querySelectorAll("[data-c]").forEach((b) => {
+        const id = +b.dataset.c, why = blocked(id);
+        b.hidden = !show.has(id);
+        b.classList.toggle("off", !!why);
+        b.title = cname(id) + (why ? ` · ${why}` : "");
+      });
+      const s = E.ORDER[st.sel];
+      $("dg-for").textContent = fearlessMode ? "Ajouter au fearless" : `${s.kind === "ban" ? "Bannir" : "Prendre"} : ${stepLabel(st.sel)}`;
+      root.querySelectorAll("[data-gr]").forEach((b) => b.classList.toggle("on", b.dataset.gr === (gridRole == null ? "" : String(gridRole))));
+      $("d-fl-pick").textContent = fearlessMode ? "terminé" : "+ ajouter des champions";
+    }
+    function take(id) {
+      const why = blocked(id);
+      if (why) { say(`${cname(id)} : ${why}.`); return; }
+      say("");
+      query.value = "";
+      if (fearlessMode) { addFearless([id]); return; }
+      const s = E.ORDER[st.sel];
+      // the role filter also says which role it is played in, if that role is open
+      const open = gridRole != null && s.kind === "pick" && !result.steps.some((x) => x.kind === "pick" && x.side === s.side && x.role === gridRole && x.i < st.sel);
+      play(st.sel, id, open ? gridRole : null);
+    }
+    grid.onclick = (e) => { const b = e.target.closest("[data-c]"); if (b) take(+b.dataset.c); };
+    query.oninput = () => { say(query.value.trim() && !matches().length ? `Aucun champion ne correspond à « ${query.value.trim()} »${gridRole != null ? " dans ce rôle" : ""}.` : ""); paintGrid(); };
+    query.onkeydown = (e) => {
+      if (e.key === "Escape") { query.value = ""; query.oninput(); }
+      if (e.key !== "Enter" || !query.value.trim()) return;
+      const m = matches();
+      if (m.length) take(m[0].id); else query.oninput();
+    };
+    root.querySelectorAll("[data-gr]").forEach((b) => (b.onclick = () => { gridRole = b.dataset.gr === "" ? null : +b.dataset.gr; query.oninput(); }));
+
+    // average win rate over the possible continuations, from the first open step
+    const projected = (r) => { const now = nextOpen(0); return ourP(now == null || r.steps[now].final == null ? r.breakdown.total : r.steps[now].final); };
+    function paintCost(free) {
+      const d = 100 * (projected(result) - projected(free)), name = [TEMPO_FR.filter(([k]) => k === st.tempo).map(([, l]) => l.split(" :")[0].toLowerCase())[0], st.target != null ? STYLE_FR[st.target].toLowerCase() : null].filter(Boolean).join(" + ");
+      $("d-cost").innerHTML = `Plan <b>${name}</b> : ${d < -0.75 ? `coûte environ <b>${num(-d)}${NB}pts</b> de win rate par rapport à la meilleure draft libre.` : "ne coûte presque rien par rapport à la meilleure draft libre."}`;
     }
 
     // ---------- painting ----------
+    const select = (i) => { st.sel = i; fearlessMode = false; say(""); save(); paint(); };
     function paint() {
-      const S = result.steps;
-      const b = result.breakdown;
-      const p = ourP(b.total);
+      const S = result.steps, b = result.breakdown, p = ourP(b.total);
+      const played = S.filter((s) => s.locked).length, now = nextOpen(0);
       const stepOf = (side, role) => S.find((s) => s.kind === "pick" && s.side === side && s.role === role);
-      const bansOf = (side) => S.filter((s) => s.kind === "ban" && s.side === side);
+      const state = (s) => `${s.i === st.sel ? "sel" : ""} ${s.locked ? "locked" : "pred"}`;
+      $("d-now").innerHTML = `${now == null ? "<b>Draft terminée</b>" : `<b>Étape ${now + 1}/20 : ${esc(stepLabel(now))}</b>`} · ${played} jouée${played > 1 ? "s" : ""} · notre win rate ${now == null ? "" : "projeté "}<b title="${now == null ? "" : "moyenne de plusieurs suites possibles"}">${pct(projected(result))}</b>`;
+      $("d-cost").textContent = plan() && now != null ? "Plan de jeu : calcul du coût…" : "";
+      $("d-undo").disabled = !past.length;
+      $("d-reset").disabled = !Object.keys(st.locks).length;
+
+      const cell = (s) => {
+        const bad = s.conflict && st.locks[s.i];
+        return `<button class="dstep s${s.side} ${s.kind} ${state(s)} ${bad ? "conflict" : ""} ${s.i === now ? "now" : ""}" data-step="${s.i}" title="${s.i + 1}. ${esc(stepLabel(s.i))}${bad ? " · saisie impossible" : ""}${s.champ != null ? ` : ${esc(cname(s.champ))} (${s.locked ? "joué" : "prévu"})` : ""}">
+        <span class="lb"><i>${s.i + 1}</i> ${shortLabel(s.i)}</span>${s.champ != null ? champImg(s.champ, "ic") : `<span class="ic"></span>`}<span class="pr">${s.final == null ? "" : pct(ourP(s.final))}</span></button>`;
+      };
+      $("d-seq").innerHTML = PHASES.map(([name, a, z]) => `<div class="dphase" style="flex:${z - a}"><div class="kicker">${name}</div><div class="cells">${S.slice(a, z).map(cell).join("")}</div></div>`).join("");
+
       const slot = (s, side, role) => {
-        if (!s || s.champ == null) return `<div class="dslot empty"></div>`;
-        const vs = stepOf(1 - side, role);
+        if (!s || s.champ == null) return `<div class="dslot s${side} empty"></div>`;
+        const vs = stepOf(1 - side, role), pl = comfort[side][E.ROLES[role]].player;
         const timing = vs && vs.champ != null ? (vs.i > s.i ? `<span class="tm blind" title="pris avant son vis-à-vis : l'adversaire a pu le contrer">à l'aveugle</span>` : `<span class="tm counter" title="pris après son vis-à-vis (${esc(cname(vs.champ))})">en réponse</span>`) : "";
-        return `<button class="dslot ${s.i === st.sel ? "sel" : ""}" data-step="${s.i}">
-          ${champImg(s.champ, "ic lg")}<span class="nm"><b>${esc(cname(s.champ))}</b>${s.locked ? ` <span class="lock" title="verrouillé">●</span>` : ""}
-          <span class="sub2">${esc(stepLabel(s.i))} ${timing}${comfort[side][E.ROLES[role]].player ? ` · ${esc(comfort[side][E.ROLES[role]].player)}` : ""} ${level(side, E.ROLES[role], s.champ)}</span></span></button>`;
+        return `<button class="dslot s${side} ${state(s)}" data-step="${s.i}">
+          ${champImg(s.champ, "ic lg")}<span class="nm"><b>${esc(cname(s.champ))}</b>
+          <span class="sub2">${s.locked ? "" : "prévu · "}${esc(stepLabel(s.i))} ${timing}${pl ? ` · ${esc(pl)}` : ""} ${level(side, E.ROLES[role], s.champ)}</span></span></button>`;
       };
       const head = (side) => `<div class="dteam s${side} ${side === ours ? "us" : ""}"><div class="kicker">Côté ${sideFR(side)} · ${who(side)}</div>
         <div class="tn">${esc(teamName(side))}</div><div class="pc">${pct(side === ours ? p : 1 - p)}</div>
-        <div class="dbans">${bansOf(side).map((s) => `<button class="dban ${s.i === st.sel ? "sel" : ""} ${s.locked ? "locked" : ""}" data-step="${s.i}" title="${esc(stepLabel(s.i))} : ${esc(cname(s.champ))}">${champImg(s.champ, "ic")}</button>`).join("")}</div></div>`;
-      document.getElementById("d-board").innerHTML = `
+        <div class="dbans">${S.filter((s) => s.kind === "ban" && s.side === side && s.champ != null).map((s) => `<button class="dban ${state(s)}" data-step="${s.i}" title="${esc(stepLabel(s.i))} : ${esc(cname(s.champ))}">${champImg(s.champ, "ic")}</button>`).join("")}</div></div>`;
+      $("d-board").innerHTML = `${now == null ? "" : `<p class="caption dline">La suite la plus probable selon le simulateur : une ligne possible parmi d'autres, son win rate peut s'écarter de la moyenne ci-dessus.</p>`}
         ${head(0)}<div class="dmid"><div class="kicker">Lane · notre WR</div></div>${head(1)}
         ${E.ROLES.map((role, ri) => {
           const l = b.lanes[ri];
           const lw = l.lane == null ? null : E.expit(sg * l.lane);
           return `${slot(stepOf(0, ri), 0, ri)}
-            <div class="dmid"><span class="rl">${ROLE_FR[role]}</span>${lw == null ? "" : `<b class="${lw >= 0.52 ? "good" : lw <= 0.48 ? "bad" : ""}">${pct(lw)}</b><span class="sec">${l.games ? l.games.toLocaleString("fr-FR") + NB + "g" : "peu de données"}</span>`}</div>
+            <div class="dmid"><span class="rl">${ROLE_FR[role]}</span>${lw == null ? "" : `<b class="${l.games < THIN ? "" : lw >= 0.52 ? "good" : lw <= 0.48 ? "bad" : ""}">${pct(lw)}</b>${l.games < THIN ? thin(l.games) : `<span class="sec">${l.games.toLocaleString("fr-FR") + NB}g</span>`}`}</div>
             ${slot(stepOf(1, ri), 1, ri)}`;
         }).join("")}`;
 
-      const cell = (s) => `<button class="dstep s${s.side} ${s.side === ours ? "us" : ""} ${s.kind} ${s.i === st.sel ? "sel" : ""} ${s.locked ? "locked" : ""} ${s.conflict && st.locks[s.i] ? "conflict" : ""}" data-step="${s.i}" title="${s.i + 1}. ${esc(stepLabel(s.i))}${s.conflict && st.locks[s.i] ? " · verrou impossible" : ""}${s.champ != null ? " : " + esc(cname(s.champ)) : ""} · notre WR projeté">
-        <span class="lb"><i>${s.i + 1}</i> ${shortLabel(s.i)}</span>${s.champ != null ? champImg(s.champ, "ic") : `<span class="ic"></span>`}<span class="pr">${s.final == null ? "" : pct(ourP(s.final))}</span></button>`;
-      document.getElementById("d-seq").innerHTML = PHASES.map(([name, a, z]) => `<div class="dphase" style="flex:${z - a}"><div class="kicker">${name}</div><div class="cells">${S.slice(a, z).map(cell).join("")}</div></div>`).join("");
-      document.getElementById("d-fl").innerHTML = st.fearless.map((c) => `<span class="flc">${champImg(c, "ic sm")}${esc(cname(c))} <button class="linklike" data-flrm="${c}" title="retirer">×</button></span>`).join("");
-      $app.querySelectorAll("[data-flrm]").forEach((x) => (x.onclick = () => { st.fearless = st.fearless.filter((c) => c !== +x.dataset.flrm); save(); run(); }));
+      $("d-fl-n").textContent = st.fearless.length ? ` · ${st.fearless.length} champion${st.fearless.length > 1 ? "s" : ""} indisponible${st.fearless.length > 1 ? "s" : ""}` : "";
+      $("d-fl").innerHTML = st.fearless.map((c) => `<span class="flc">${champImg(c, "ic sm")}${esc(cname(c))} <button class="linklike" data-flrm="${c}" title="retirer" aria-label="retirer ${esc(cname(c))}">×</button></span>`).join("");
+      root.querySelectorAll("[data-flrm]").forEach((x) => (x.onclick = () => change(() => { st.fearless = st.fearless.filter((c) => c !== +x.dataset.flrm); })));
 
       paintDetail();
+      paintGrid();
       paintAnalysis(b, p);
-      $app.querySelectorAll("[data-step]").forEach((el) => (el.onclick = () => { st.sel = +el.dataset.step; save(); paint(); document.getElementById("d-detail").scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
+      root.querySelectorAll("[data-step]").forEach((el) => (el.onclick = () => select(+el.dataset.step)));
     }
 
-    // why a lock could not be applied as asked (the past decided otherwise)
+    // why an entry could not be applied as asked (the past decided otherwise)
     function conflictText(s) {
       const c = s.conflict, l = st.locks[s.i];
       if (!c || !l) return "";
-      if (c.reason === "taken") return `Verrou impossible : ${esc(cname(l.champ))} a déjà été ${E.ORDER[c.step].kind === "ban" ? "banni" : "pris"} à l'étape ${c.step + 1} (${esc(stepLabel(c.step))}). Cette étape est jouée par le simulateur ; verrouille aussi l'étape ${c.step + 1} si ce n'est pas ce qui s'est passé.`;
-      if (c.reason === "excluded") return `Verrou impossible : ${esc(cname(l.champ))} est dans la liste fearless / bans en plus.`;
+      if (c.reason === "taken") return `Saisie impossible : ${esc(cname(l.champ))} a déjà été ${E.ORDER[c.step].kind === "ban" ? "banni" : "pris"} à l'étape ${c.step + 1} (${esc(stepLabel(c.step))}). Cette étape est jouée par le simulateur ; corrige l'étape ${c.step + 1} si ce n'est pas ce qui s'est passé.`;
+      if (c.reason === "excluded") return `Saisie impossible : ${esc(cname(l.champ))} est dans la liste fearless / bans en plus.`;
       if (c.reason === "role") return `${ROLE_FR[E.ROLES[l.role]]} déjà pris par ce côté : ${esc(cname(l.champ))} joue ${ROLE_FR[E.ROLES[s.role]]}.`;
       return "";
+    }
+    // a flex pick entered earlier may sit in the role this champion really plays
+    function swapHint(s) {
+      if (s.kind !== "pick" || !s.locked) return null;
+      const main = E.ROLES.map((_, ri) => roleGames(ri, s.champ)).reduce((m, g, ri, a) => (g > a[m] ? ri : m), 0);
+      if (main === s.role || roleGames(main, s.champ) < 3 * roleGames(s.role, s.champ)) return null;
+      const other = result.steps.find((x) => x.kind === "pick" && x.side === s.side && x.role === main && x.locked);
+      return other ? { main, other } : null;
     }
 
     function paintDetail() {
       const s = result.steps[st.sel];
-      const el = document.getElementById("d-detail");
+      const el = $("d-detail");
       if (!s) { el.innerHTML = ""; return; }
-      const pick = s.kind === "pick";
-      const opp = 1 - s.side;
+      const pick = s.kind === "pick", opp = 1 - s.side, mine = s.side === ours;
       const lock = st.locks[s.i];
-      const best = s.alts.reduce((m, a) => (m == null || sg * (s.side === ours ? 1 : -1) * (a.final - m.final) > 0 ? a : m), null);
+      const best = s.alts[0], ties = s.alts.filter((a) => a.tie).length;
       const rows = s.alts.map((a) => {
         const chosen = a.champ === s.champ && a.role === s.role;
-        const face = pick ? a.picks[opp][a.role] : null;
-        return `<tr class="${chosen ? "chosen" : ""}"><td>${champ(a.champ)}</td>
-          ${pick ? `<td>${ROLE_FR[E.ROLES[a.role]]}</td><td>${face != null && face >= 0 ? champ(face, "ic sm") : "–"}</td><td>${level(s.side, E.ROLES[a.role], a.champ) || `<span class="muted">–</span>`}</td>` : ""}
-          <td class="n"><b>${pct(ourP(a.final))}</b></td><td class="n sec">${a === best ? "meilleure" : pts(sg * (a.final - best.final))}</td>
-          <td>${chosen ? `<span class="muted small">${s.locked ? "verrouillé" : "choisi"}</span>` : `<button class="linklike" data-take="${a.champ}" data-role="${pick ? a.role : ""}">prendre</button>`}</td></tr>`;
+        const face = pick && a.face.length ? a.face.slice(0, 2) : [];
+        const seen = face.length ? laneSeen(a.role, a.champ, face[0][0]) : null;
+        return `<tr class="${chosen ? "chosen" : ""} ${a.tie ? "tie" : ""}"><td>${champ(a.champ)}${pick ? ` ${tempoMark(a.role, a.champ)}` : ""}</td>
+          ${pick ? `<td>${ROLE_FR[E.ROLES[a.role]]}</td><td class="lvc">${level(s.side, E.ROLES[a.role], a.champ) || `<span class="muted">–</span>`}</td><td class="face">${face.map(([c]) => `<span title="${esc(cname(c))}">${champImg(c, "ic sm")}</span>`).join("") || "–"}${seen != null ? thin(seen) : ""}</td>` : ""}
+          ${mine ? "" : `<td class="n">${pct(a.likely)}</td>`}
+          <td class="n"><b>${pct(ourP(a.final))}</b></td><td>${a.tie ? (ties > 1 ? `<span class="eq">équivalente</span>` : `<span class="eq">meilleure</span>`) : `<span class="sec">${pts(sg * (a.final - best.final))}</span>`}</td>
+          <td>${chosen && s.locked ? `<span class="muted small">joué</span>` : `<button class="linklike" data-take="${a.champ}" data-role="${pick ? a.role : ""}">${s.kind === "ban" ? "bannir" : "prendre"}</button>`}</td></tr>`;
       }).join("");
+      const swap = swapHint(s);
       const sty = pick && s.champ != null ? styleOf(s.champ) : null;
-      el.innerHTML = `<div class="dd-head"><h3>${esc(stepLabel(s.i))}</h3><span class="muted">étape ${s.i + 1}/20 · côté ${sideFR(s.side)} · ${s.locked ? "verrouillée" : "choisie par le simulateur"}</span></div>
+      const advice = s.locked ? `<b>${esc(cname(s.champ))}</b> : joué`
+        : mine ? (ties > 1 ? `${ties} options se valent : prends celle que ton joueur préfère` : `Une option se détache : <b>${esc(cname(best.champ))}</b>`)
+        : `Ce qu'ils devraient ${pick ? "prendre" : "bannir"} : <b>${s.alts.slice().sort((a, b) => b.likely - a.likely).slice(0, 3).map((a) => esc(cname(a.champ))).join(", ")}</b>`;
+      el.innerHTML = `<div class="dd-head"><h3>${esc(stepLabel(s.i))}</h3><span>${advice}</span></div>
         ${conflictText(s) ? `<p class="err">${conflictText(s)}</p>` : ""}
-        <div class="dd-ctl">
-          <span class="cpick">${champImg(lock ? lock.champ : null, "ic") || `<span class="ic"></span>`}<input id="dd-champ" list="champlist" value="${lock ? esc(cname(lock.champ)) : ""}" placeholder="${s.kind === "ban" ? "Bannir…" : "Imposer un champion…"}" spellcheck="false"></span>
-          ${pick ? `<select id="dd-role"><option value="">rôle auto</option>${E.ROLES.map((r, ri) => `<option value="${ri}" ${lock && lock.role === ri ? "selected" : ""}>${ROLE_FR[r]}</option>`).join("")}</select>` : ""}
-          ${lock ? `<button class="btn ghost" id="dd-free">Laisser le simulateur choisir</button>` : ""}
-        </div>
-        ${s.kind === "ban" && them.teamBans && them.teamBans.length && s.side === ours ? `<p class="caption">Bans conseillés par le rapport : ${them.teamBans.slice(0, 6).map((x) => `<button class="linklike chipbtn" data-take="${x.champ}" data-role="" title="${esc(x.player)} · ${x.g} g · ${pct(x.wr)}">${champImg(x.champ, "ic sm")}${esc(cname(x.champ))}</button>`).join(" ")}</p>` : ""}
-        <div class="sub"><h3>Options étudiées</h3><span class="muted">chacune jouée jusqu'au bout de la draft · notre WR final${pick ? " · « face à » = le vis-à-vis qu'elle reçoit dans ce scénario" : ""}</span></div>
-        <div class="tbl-wrap"><table class="dalts"><tr><th>Champion</th>${pick ? "<th>Rôle</th><th>Face à</th><th>Niveau du joueur</th>" : ""}<th class="n">Notre WR</th><th class="n">Écart</th><th></th></tr>${rows}</table></div>
+        ${swap ? `<p class="caption">${esc(cname(s.champ))} joue surtout ${ROLE_FR[E.ROLES[swap.main]]}, où ${esc(cname(swap.other.champ))} est placé. <button class="linklike" id="dd-swap">Échanger leurs rôles</button></p>` : ""}
+        ${lock ? `<div class="dd-ctl">${pick && s.locked ? `<label>Rôle <select id="dd-role">${E.ROLES.map((r, ri) => `<option value="${ri}" ${s.role === ri ? "selected" : ""}>${ROLE_FR[r]}</option>`).join("")}</select></label>` : ""}<button class="btn ghost" id="dd-free">Effacer cette étape</button></div>` : ""}
+        ${!pick && them.teamBans && them.teamBans.length && mine ? `<p class="caption">Bans conseillés par le rapport : ${them.teamBans.slice(0, 6).map((x) => `<button class="linklike chipbtn" data-take="${x.champ}" data-role="" title="${esc(x.player)} · ${x.g} g · ${pct(x.wr)}">${champImg(x.champ, "ic sm")}${esc(cname(x.champ))}</button>`).join(" ")}</p>` : ""}
+        <div class="tbl-wrap"><table class="dalts"><tr><th>Champion</th>${pick ? `<th>Rôle</th><th>Niveau</th><th title="le vis-à-vis le plus fréquent dans les suites jouées">Face à</th>` : ""}${mine ? "" : `<th class="n" title="parmi les options étudiées">Probable</th>`}<th class="n">Notre WR</th><th>Écart</th><th></th></tr>${rows}</table></div>
         ${sty ? `<div class="dd-style"><span class="muted small">Style de ${esc(cname(s.champ))} (0–5)${styleOver()[s.champ] ? " · modifié" : ""} :</span>
-          ${STYLE_FR.map((n, k) => `<label>${n} <input type="number" min="0" max="5" step="1" value="${sty[k]}" data-sty="${k}"></label>`).join("")}
+          ${STYLE_FR.map((n, k) => `<label>${n} <input type="number" min="0" max="5" step="0.5" value="${sty[k]}" data-sty="${k}"></label>`).join("")}
           ${styleOver()[s.champ] ? `<button class="linklike" id="dd-sty-reset">par défaut</button>` : ""}</div>` : ""}`;
 
-      const inp = document.getElementById("dd-champ");
-      const roleSel = document.getElementById("dd-role");
-      const roleVal = () => (roleSel && roleSel.value !== "" ? +roleSel.value : null);
-      inp.onchange = () => {
-        const id = findChamp(inp.value);
-        if (id == null) { inp.classList.add("bad-input"); return; }
-        setLock(s.i, id, roleVal());
-      };
-      if (roleSel) roleSel.onchange = () => { const l = st.locks[s.i]; setLock(s.i, l ? l.champ : s.champ, roleVal()); };
-      const free = document.getElementById("dd-free");
-      if (free) free.onclick = () => { delete st.locks[s.i]; save(); run(); };
-      el.querySelectorAll("[data-take]").forEach((x) => (x.onclick = () => setLock(s.i, +x.dataset.take, x.dataset.role === "" ? null : +x.dataset.role)));
+      if ($("dd-swap")) $("dd-swap").onclick = () => setRole(s, swap.main);
+      if ($("dd-role")) $("dd-role").onchange = (e) => setRole(s, +e.target.value);
+      if ($("dd-free")) $("dd-free").onclick = () => change(() => { delete st.locks[s.i]; });
+      el.querySelectorAll("[data-take]").forEach((x) => (x.onclick = () => {
+        const why = blocked(+x.dataset.take);
+        if (why) { say(`${cname(+x.dataset.take)} : ${why}.`); return; }
+        play(s.i, +x.dataset.take, x.dataset.role === "" ? null : +x.dataset.role);
+      }));
       el.querySelectorAll("[data-sty]").forEach((x) => (x.onchange = () => {
         const o = styleOver();
         const v = styleOf(s.champ).slice();
-        v[+x.dataset.sty] = Math.max(0, Math.min(5, Math.round(+x.value || 0)));
+        v[+x.dataset.sty] = Math.max(0, Math.min(5, Math.round(2 * (+x.value || 0)) / 2));
         o[s.champ] = v; store.set("draftStyles", o); run();
       }));
-      const rs = document.getElementById("dd-sty-reset");
-      if (rs) rs.onclick = () => { const o = styleOver(); delete o[s.champ]; store.set("draftStyles", o); run(); };
+      if ($("dd-sty-reset")) $("dd-sty-reset").onclick = () => { const o = styleOver(); delete o[s.champ]; store.set("draftStyles", o); run(); };
+    }
+
+    // our win rate by game length: one line against the 50 % mark, numbers below
+    const CW = window.innerWidth < 700 ? 340 : 640, CH = 200, CL = 40, CR = 12, CT = 12, CB = 26;
+    function curveScale(b) {
+      const v = b.curve.map((c) => ({ t: c.t, p: ourP(c.v) }));
+      const half = Math.max(0.1, Math.ceil(Math.max(...v.map((c) => Math.abs(c.p - 0.5))) * 20 + 0.2) / 20);
+      const x = (t) => CL + ((t - v[0].t) / (v[v.length - 1].t - v[0].t)) * (CW - CL - CR), y = (q) => CT + ((0.5 + half - q) / (2 * half)) * (CH - CT - CB);
+      return { v, half, x, y };
+    }
+    function curveHtml(b, p) {
+      const { v, half, x, y } = curveScale(b), first = v[0].p, last = v[v.length - 1].p;
+      let cross = null;
+      for (let i = 1; i < v.length; i++) if ((v[i - 1].p - 0.5) * (v[i].p - 0.5) < 0) cross = v[i - 1].t + (v[i].t - v[i - 1].t) * (0.5 - v[i - 1].p) / (v[i].p - v[i - 1].p);
+      const gap = Math.abs(last - first), ticks = v.filter((c, i) => i % 2 === 0);
+      const text = gap < 0.04 ? "Notre avantage ne dépend presque pas de la durée de la game."
+        : cross != null ? (last > first ? `Ils sont devant au début ; nous à partir de <b>${Math.round(cross)}${NB}min</b> : tenir et jouer la game longue.` : `Nous sommes devant jusqu'à <b>${Math.round(cross)}${NB}min</b>, eux ensuite : il faut finir avant.`)
+        : last > first ? `${last > 0.5 ? "Devant tout du long, et de plus en plus" : "Derrière tout du long, mais de moins en moins"} : la game longue nous arrange.` : `${last > 0.5 ? "Devant tout du long, mais de moins en moins" : "Derrière tout du long, et de plus en plus"} : la game courte nous arrange.`;
+      const grid = [0.5 + half, 0.5 + half / 2, 0.5, 0.5 - half / 2, 0.5 - half];
+      return `<div class="sub"><h3>Selon la durée de la game</h3><span class="muted">notre win rate si la game finit vers cette minute</span></div>
+        <p class="dcurve-say">${text}</p>
+        <div class="dcurve" id="d-curve"><svg viewBox="0 0 ${CW} ${CH}" role="img" aria-label="Notre win rate selon la durée : ${ticks.map((c) => `${c.t} min ${pct(c.p)}`).join(", ")}">
+          ${grid.map((q) => `<line x1="${CL}" x2="${CW - CR}" y1="${y(q)}" y2="${y(q)}" class="${q === 0.5 ? "mid" : "g"}"/><text x="${CL - 6}" y="${y(q) + 4}" text-anchor="end">${pct(q)}</text>`).join("")}
+          ${ticks.filter((c, i) => CW > 400 || i % 2 === 0).map((c) => `<text x="${x(c.t)}" y="${CH - 6}" text-anchor="${c === v[0] ? "start" : c === v[v.length - 1] ? "end" : "middle"}">${c.t}${NB}min</text>`).join("")}
+          <polyline points="${v.map((c) => `${x(c.t)},${y(c.p)}`).join(" ")}" class="line s${ours}"/>
+          <g class="cur" hidden><line y1="${CT}" y2="${CH - CB}" class="hair"/><circle r="4.5" class="dot s${ours}"/></g></svg><div class="dcurve-tip" hidden></div></div>
+        <table class="dcurve-t"><tr><th>Fin vers</th>${ticks.map((c) => `<th class="n">${c.t}${NB}min</th>`).join("")}</tr><tr><td>Notre WR</td>${ticks.map((c) => `<td class="n">${pct(c.p)}</td>`).join("")}</tr></table>
+        <p class="caption">Appris sur des games ranked. En équipe, l'effet va dans le même sens mais est environ deux fois plus faible (mesuré sur 41${NB}000 games pro).</p>`;
+    }
+    function hookCurve(b) {
+      const box = $("d-curve");
+      if (!box) return;
+      const { v, x, y } = curveScale(b), svg = box.querySelector("svg"), g = box.querySelector(".cur"), tip = box.querySelector(".dcurve-tip");
+      svg.onpointermove = (e) => {
+        const r = svg.getBoundingClientRect(), u = ((e.clientX - r.left) / r.width) * CW;
+        const c = v.reduce((m, q) => (Math.abs(x(q.t) - u) < Math.abs(x(m.t) - u) ? q : m));
+        g.removeAttribute("hidden"); tip.hidden = false;
+        g.querySelector("line").setAttribute("x1", x(c.t)); g.querySelector("line").setAttribute("x2", x(c.t));
+        g.querySelector("circle").setAttribute("cx", x(c.t)); g.querySelector("circle").setAttribute("cy", y(c.p));
+        tip.innerHTML = `<b>${pct(c.p)}</b> si la game finit vers ${c.t}${NB}min`;
+        tip.style.left = `${Math.min(82, Math.max(18, (x(c.t) / CW) * 100))}%`; tip.style.top = `${(y(c.p) / CH) * 100}%`;
+      };
+      svg.onpointerleave = () => { g.setAttribute("hidden", ""); tip.hidden = true; };
     }
 
     function paintAnalysis(b, p) {
-      const T = b.totals;
-      const st0 = b.style;
-      const mine = ours === 0 ? st0.blue : st0.red, other = ours === 0 ? st0.red : st0.blue;
-      const mMain = st0.main[ours], oMain = st0.main[theirs];
+      const T = b.totals, mine = b.team[ours], other = b.team[theirs];
       const beats = (x, y) => (x === 1 && y === 0) || (x === 2 && y === 1) || (x === 0 && y === 2);
-      const verdict = mMain === oMain ? `Même style des deux côtés (${STYLE_FR[mMain]}) : le triangle ne départage presque pas.`
-        : beats(mMain, oMain) ? `Notre ${STYLE_FR[mMain]} bat leur ${STYLE_FR[oMain]}.` : `Leur ${STYLE_FR[oMain]} bat notre ${STYLE_FR[mMain]}.`;
-      const bars = (s, cls) => STYLE_FR.map((n, k) => `<div class="sbar"><span>${n}</span><i class="${cls}" style="width:${Math.round(s[k] * 100)}%"></i><em>${num(s[k] * 5, 1)}</em></div>`).join("");
+      const lean = (t) => (t.tempo > 1.2 * E.TEMPO ? "late" : t.tempo < -1.2 * E.TEMPO ? "early" : "régulière");
+      const verdict = mine.main === other.main ? `Même style des deux côtés (${STYLE_FR[mine.main]}).`
+        : beats(mine.main, other.main) ? `Notre ${STYLE_FR[mine.main]} bat leur ${STYLE_FR[other.main]}.` : `Leur ${STYLE_FR[other.main]} bat notre ${STYLE_FR[mine.main]}.`;
+      const bars = (t, cls) => STYLE_FR.map((n, k) => `<div class="sbar"><span>${n}</span><i class="${cls}" style="width:${Math.round(t.raw[k] * 100)}%"></i><em>${num(t.raw[k] * 5, 1)}</em></div>`).join("");
+      // the first and last tenth of 5,948 real games
+      const front = (t) => (t.tank < 8400 ? "peu de frontline" : t.tank > 9800 ? "grosse frontline" : "frontline correcte");
+      const shape = (t) => `Dégâts ${pct(1 - t.ap)} AD / ${pct(t.ap)} AP${t.ap < 0.2 || t.ap > 0.8 ? ` <span class="bad">(presque un seul type)</span>` : ""} · ${front(t)}`;
       const syn = (side) => b.syn[side].filter((x) => x.value != null).map((x) => `<li>${champImg(x.a, "ic sm")}${esc(cname(x.a))} + ${champImg(x.b, "ic sm")}${esc(cname(x.b))} <span class="${x.value > 0.03 ? "good" : x.value < -0.03 ? "bad" : "sec"}">${pts(x.value)}</span></li>`).join("");
+      const foes = (side) => b.counters[side].map((x) => { const [c, v] = side ? [x.b, x.a] : [x.a, x.b]; return `<li>${champImg(c, "ic sm")}${esc(cname(c))} contre ${champImg(v, "ic sm")}${esc(cname(v))} <span class="${side === ours ? "good" : "bad"}">${pts(sg * x.value)}</span></li>`; }).join("") || `<li class="muted">Rien de marquant.</li>`;
       const part = (l, v) => `<tr><td>${l}</td><td class="n"><b class="${sg * v > 0.01 ? "good" : sg * v < -0.01 ? "bad" : ""}">${pts(sg * v)}</b></td></tr>`;
-      document.getElementById("d-analysis").innerHTML = `
+      const full = result.picks[0].concat(result.picks[1]).every((c) => c >= 0);
+      $("d-analysis").innerHTML = `
         <div class="sub"><h3>Pourquoi ${pct(p)}</h3><span class="muted">contribution de chaque critère à notre win rate (points autour de 50${NB}%)</span></div>
         <div class="dgrid">
-          <table class="dparts">${part("Matchups de lane", T.lane)}${part("Niveau des joueurs", T.comfort)}${part("Synergies (duos)", T.syn)}${part("Style de compo", T.style)}
+          <table class="dparts">${part("Matchups de lane", T.lane)}${part("Niveau des joueurs", T.comfort)}${part("Synergies (duos u.gg)", T.syn)}${part("Contres hors lane et autres duos", T.team)}
             <tr class="tot"><td>Total</td><td class="n"><b>${pct(p)}</b></td></tr></table>
           <div class="dstyles">
-            <div><div class="kicker">${esc(teamName(ours))} · ${STYLE_FR[mMain]}${st.target != null ? " (visé)" : ""}</div>${bars(mine, "us")}</div>
-            <div><div class="kicker">${esc(teamName(theirs))} · ${STYLE_FR[oMain]}</div>${bars(other, "them")}</div>
-            <p class="caption">${verdict} Triangle ${pts(sg * st0.tri)}, engagement dans un style ${pts(sg * st0.ident)}. Moyenne des 5 champions, sur 5.</p>
+            <div><div class="kicker">${esc(teamName(ours))} · ${STYLE_FR[mine.main]}${st.target != null ? ` (visé : ${STYLE_FR[st.target]})` : ""}</div>${bars(mine, "us")}<p class="caption">${full ? `${shape(mine)} · compo ${lean(mine)}` : ""}</p></div>
+            <div><div class="kicker">${esc(teamName(theirs))} · ${STYLE_FR[other.main]}</div>${bars(other, "them")}<p class="caption">${full ? `${shape(other)} · compo ${lean(other)}` : ""}</p></div>
+            <p class="caption">${verdict} Le style d'une équipe est celui où elle dépasse le plus une équipe moyenne. Sur 2 millions de games, un style qui contre l'autre vaut environ 1${NB}point ; il est déjà compté dans les contres hors lane.</p>
           </div>
+        </div>
+        ${full ? curveHtml(b, p) : ""}
+        <div class="dgrid">
+          <div><div class="sub"><h3>Nos contres hors lane</h3></div><ul class="dsyn">${foes(ours)}</ul></div>
+          <div><div class="sub"><h3>Leurs contres hors lane</h3></div><ul class="dsyn">${foes(theirs)}</ul></div>
         </div>
         <div class="dgrid">
           <div><div class="sub"><h3>Nos duos</h3></div><ul class="dsyn">${syn(ours) || `<li class="muted">–</li>`}</ul></div>
           <div><div class="sub"><h3>Leurs duos</h3></div><ul class="dsyn">${syn(theirs) || `<li class="muted">–</li>`}</ul></div>
         </div>
-        ${us ? "" : `<p class="caption"><b>Pas de rapport pour notre équipe</b> : nos joueurs sont supposés moyennement à l'aise sur tout. Choisis notre rapport en haut pour compter leur vrai niveau.</p>`}
-        <p class="caption">Duos u.gg : top–jungle, mid–jungle, jungle–support, ADC–support, comparés à ce que les deux champions font chacun de leur côté. Niveau des joueurs : games sur le champion au rôle (main + smurfs), sinon dans un autre rôle ou maîtrise ; un champion jamais joué coûte environ 9${NB}points.</p>`;
+        <p class="caption">Duos u.gg : top–jungle, mid–jungle, jungle–support, ADC–support, comparés à ce que les deux champions font chacun de leur côté. Niveau des joueurs : games sur le champion au rôle (main + smurfs), sinon dans un autre rôle ou maîtrise ; un champion jamais joué coûte environ 7${NB}points par rapport à un champion bien maîtrisé.</p>`;
+      hookCurve(b);
     }
 
     // ---------- settings ----------
-    document.getElementById("d-us").onchange = (e) => { st.us = e.target.value || null; save(); renderDraft(file); };
-    $app.querySelectorAll("[data-side]").forEach((b) => (b.onclick = () => { st.side = +b.dataset.side; save(); renderDraft(file); }));
-    document.getElementById("d-target").onchange = (e) => { st.target = e.target.value === "" ? null : +e.target.value; save(); run(); };
-    document.getElementById("d-tier").onchange = (e) => { st.tier = e.target.value; save(); renderDraft(file); };
-    document.getElementById("d-reset").onclick = () => { st.locks = {}; save(); run(); };
-    const addFearless = (ids) => {
-      ids.forEach((c) => { if (c != null && c >= 0 && !st.fearless.includes(c)) st.fearless.push(c); });
-      Object.keys(st.locks).forEach((j) => { if (st.fearless.includes(st.locks[j].champ)) delete st.locks[j]; });
-      save(); run();
+    $("d-us").onchange = (e) => { st.us = e.target.value || null; save(); renderDraft(file); };
+    root.querySelectorAll("[data-side]").forEach((b) => (b.onclick = () => { st.side = +b.dataset.side; save(); renderDraft(file); }));
+    $("d-target").onchange = (e) => { st.target = e.target.value === "" ? null : +e.target.value; save(); run(); };
+    $("d-tempo").onchange = (e) => { st.tempo = e.target.value || null; save(); run(); };
+    $("d-tier").onchange = (e) => { st.tier = e.target.value; save(); renderDraft(file); };
+    $("d-real").onchange = (e) => { st.realPools = e.target.checked; save(); run(); };
+    $("d-reset").onclick = () => change(() => { st.locks = {}; st.sel = 0; });
+    $("d-undo").onclick = undo;
+    document.onkeydown = (e) => {
+      if (!root.isConnected) { document.onkeydown = null; return; }
+      const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.value !== "" && e.target.type !== "range" && e.target.type !== "checkbox";
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z" && !typing) { e.preventDefault(); undo(); }
     };
-    const flIn = document.getElementById("d-fl-add");
-    flIn.onchange = () => { const id = findChamp(flIn.value); if (id == null) { flIn.classList.add("bad-input"); return; } flIn.value = ""; flIn.classList.remove("bad-input"); addFearless([id]); };
-    document.getElementById("d-fl-game").onclick = () => {
+    function addFearless(ids) {
+      change(() => {
+        ids.forEach((c) => { if (c != null && c >= 0 && !st.fearless.includes(c)) st.fearless.push(c); });
+        Object.keys(st.locks).forEach((j) => { if (st.fearless.includes(st.locks[j].champ)) delete st.locks[j]; });
+      });
+    }
+    $("d-fl-pick").onclick = () => { fearlessMode = !fearlessMode; say(""); paintGrid(); if (fearlessMode) query.focus(); };
+    $("d-fl-game").onclick = () => {
       if (!result) return;
-      st.locks = {};
-      addFearless([...result.picks[0], ...result.picks[1]]);
+      change(() => {
+        [...result.picks[0], ...result.picks[1]].forEach((c) => { if (c >= 0 && !st.fearless.includes(c)) st.fearless.push(c); });
+        st.locks = {}; st.sel = 0;
+      });
     };
-    document.getElementById("d-fl-clear").onclick = () => { st.fearless = []; save(); run(); };
-    $app.querySelectorAll("[data-w]").forEach((r) => (r.oninput = () => {
+    $("d-fl-clear").onclick = () => change(() => { st.fearless = []; });
+    root.querySelectorAll("[data-w]").forEach((r) => (r.oninput = () => {
       st.weights[r.dataset.w] = +r.value;
-      document.getElementById(`w-${r.dataset.w}`).textContent = "×" + num(+r.value);
+      $(`w-${r.dataset.w}`).textContent = "×" + num(+r.value);
       save(); runSoon();
     }));
     run();

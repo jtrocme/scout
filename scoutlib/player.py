@@ -366,6 +366,7 @@ def analyze(p: dict, static: Static, roster_role: str, now_ms: int) -> dict:
         "surrender": surrender,
         "pocket": pocket[:5],
         "masteryTop": mastery_top,
+        "masteryAll": [[m["championId"], m["championPoints"]] for m in p.get("masteries", [])],  # draft: who knows what
         "lastGame": allr[0]["start"] if allr else None,
         "firstGame": allr[-1]["start"] if allr else None,
     }

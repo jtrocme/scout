@@ -75,7 +75,7 @@ def load_profile(client: RiotClient, p: dict, start_time: int, max_games: int):
     p["summoner"] = client.summoner(p["puuid"]) or {}
     p["leagues"] = client.leagues(p["puuid"])
     try:
-        p["masteries"] = client.masteries(p["puuid"])[:40]
+        p["masteries"] = client.masteries(p["puuid"])
     except RiotError:
         p["masteries"] = []
     p["ids"] = client.match_ids(p["puuid"], start_time=start_time, type_="ranked", limit=max_games)

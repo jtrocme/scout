@@ -109,57 +109,81 @@ côtés, chaque équipe cherchant la meilleure draft pour elle, dans l'ordre :
 | Bans 2  | R4 B4 R5 B5 |
 | Picks 2 | R4 · B4 B5 · R5 |
 
-Ce qu'il compte (tout en log-odds, additionné) :
+**Le win rate** additionne (en log-odds) :
 - **Matchups de lane** : WR u.gg de chaque champion contre son vis-à-vis,
   ramené vers ce que prédisent les WR des deux champions quand il y a peu de games.
 - **Synergies** : les duos u.gg (top–jungle, mid–jungle, jungle–support,
   ADC–support), comparés à ce que les deux champions font chacun de leur côté.
-- **Niveau des joueurs** : games du joueur sur le champion au rôle (main +
-  smurfs), sinon dans un autre rôle ou en maîtrise. Un champion jamais joué
-  coûte ~9 points. Sans rapport pour une équipe, ses joueurs sont supposés
-  moyennement à l'aise sur tout.
-- **Style de compo** : chaque champion est noté engage / peel / poke sur 5
-  (`scoutlib/styles.json`, modifiable à la main ou champion par champion dans la
-  page). Peel bat engage, poke bat peel, engage bat poke ; une équipe qui
-  s'engage dans un style gagne un bonus. On peut imposer notre style visé.
+- **Contres hors lane et autres duos** : chaque champion contre les quatre
+  adversaires qui ne sont pas face à lui, et les duos que u.gg ne donne pas.
+  Appris sur 2,2 millions de games ranked publiques (`scoutlib/ratings.json`).
+  C'est là que se voient « peel bat engage », « poke bat peel », « engage bat poke ».
+- **Niveau des joueurs** : maîtrise et games du joueur sur le champion (main +
+  smurfs), sur une courbe mesurée sur les mêmes games : une première game coûte
+  ~7,5 points par rapport à un champion à 50–100k, un main (600k+) en gagne ~2,7.
+  Sans rapport, une équipe vaut une équipe moyenne.
 
-Comment il drafte : à chaque étape il prend les meilleures options, joue la
-suite de la draft (les deux côtés en glouton) pour chacune et garde celle qui
-finit le mieux. Un pick dont l'adversaire n'a pas encore pris le rôle est jugé
-contre les réponses qui lui restent : les picks sûrs sortent en premier, les
-counters en dernier.
+**Selon la durée** : certains champions gagnent plus les games courtes, d'autres
+les longues. Ça ne change pas le win rate de la draft mais dit *quand* elle gagne :
+la page trace notre win rate de 18 à 42 min. En équipe (games pro), l'effet va
+dans le même sens mais est environ deux fois plus faible.
+
+**Le plan de jeu** oriente nos picks : un rythme (early, régulier, late) et/ou un
+style (engage, peel, poke). Il ne change pas le calcul du win rate ; la page dit
+combien de points il coûte par rapport à la meilleure draft libre. Les styles sont
+notés sur 5 dans `scoutlib/styles.json` (modifiable à la main ou dans la page) :
+des notes au jugé, ajustées de 1 point au plus d'après les résultats réels.
+
+**Le choix** tient aussi compte de préférences qui ne changent pas le win rate
+affiché : les joueurs prennent surtout ce qu'ils jouent vraiment (désactivable)
+et on évite une équipe presque toute AD ou toute AP (`scoutlib/profiles.json`,
+mesuré sur les games du cache).
+
+Comment il drafte : à chaque étape il prend les 8 meilleures options et joue 12
+suites possibles de la draft pour chacune, avec des goûts un peu différents ; le
+win rate d'une option est leur moyenne. Les options trop proches pour être
+départagées sont marquées « équivalente ». Un pick dont l'adversaire n'a pas
+encore pris le rôle est jugé contre les réponses qui lui restent ; un matchup
+avec peu de games est compté comme un peu pire qu'il n'en a l'air.
 
 La draft est une ligne : chaque étape décide avec ce qui a déjà été joué, et
-rien d'autre. Un verrou (« ils ont pris ça » pendant une vraie draft, ou « moi
-je prendrais ça ici ») remplace seulement la décision de son étape : ce qui
-vient avant ne bouge jamais, ce qui vient après s'adapte. Si le passé rend un
-verrou impossible (champion déjà banni ou pris plus tôt), il n'est pas
-appliqué : l'étape est marquée « ! » et le panneau dit à quelle étape le
-champion est parti.
+rien d'autre. Entrer un champion (« ils ont pris ça », ou « moi je prendrais ça
+ici ») remplace seulement son étape : ce qui vient avant ne bouge jamais, ce qui
+vient après s'adapte. Si le passé rend la saisie impossible (champion déjà banni
+ou pris), l'étape est marquée « ! » et le panneau dit pourquoi.
 
-Dans le tableau, chaque pick est marqué « à l'aveugle » (pris avant son
-vis-à-vis) ou « en réponse ».
+Pendant une draft :
+- taper le début du nom puis **Entrée**, ou cliquer dans la grille ou sur une
+  option : l'étape est jouée et on passe à la suivante. **Ctrl+Z** annule ;
+- trait plein = joué, pointillé = prévu par le simulateur. À leurs étapes, la
+  colonne « Probable » dit ce qu'ils risquent de prendre ;
+- le rôle est deviné (rôle habituel du champion). Pour un flex mal placé :
+  changer le rôle dans le panneau, ou « Échanger leurs rôles » quand il le propose ;
+- le win rate du haut est la moyenne des suites possibles ; le tableau en montre
+  une seule. 2 ou 3 points d'écart, c'est presque égal.
 
-**Fearless / bans en plus** : une liste de champions que personne ne peut
-prendre, en plus des 10 bans. Pour une série fearless, « + les 10 picks de
-cette draft » ajoute les picks de la draft affichée et enlève les verrous :
-c'est la game suivante.
-
-Dans la page :
-- choisir le rapport de **notre équipe** (pour notre niveau), notre côté, l'elo
-  des stats, le style visé et le poids de chaque critère ;
-- cliquer une étape (bandeau des 20 étapes, bans ou picks) : options étudiées
-  avec notre WR final pour chacune, le vis-à-vis qu'elle reçoit dans ce
-  scénario et le niveau du joueur ; **prendre** une option ou taper un champion
-  la verrouille (rôle auto ou imposé), et tout ce qui suit s'adapte aussitôt ;
-- « Pourquoi xx % » : contribution de chaque critère, styles des deux équipes,
-  duos.
-Réglages et verrous sont gardés dans le navigateur, par rapport.
+**Fearless / bans en plus** (dans « Réglages et fearless ») : des champions que
+personne ne peut prendre, en plus des 10 bans. « + les 10 picks de cette draft »
+prépare la game suivante d'une série. Réglages et draft sont gardés dans le
+navigateur, par rapport.
 
 Données : fichiers publics de u.gg (`matchups` et `champion_duos`, ranked solo,
 monde, deux derniers patchs fusionnés), lus pour tous les champions une fois
 par patch (~1 min la première fois), puis une table par elo dans
-`cache/ugg/matrix`. Aucune requête à l'API Riot.
+`cache/ugg/matrix`. Aucune requête à l'API Riot. Si quelques fichiers manquent,
+la table sert quand même et la page le dit ; si u.gg ne répond pas, la page
+affiche l'erreur et un bouton « Réessayer ».
+
+Vérifier et régler :
+- `node --test tests/draft.test.js` et `python -m unittest discover tests` ;
+- `node tools/backtest.js` : compare le score aux vraies games du cache
+  (`--queue 0,700` pour les customs et la Clash seulement) ;
+- `python tools/profiles.py` : refait `scoutlib/profiles.json` ;
+- `python tools/ratings.py` : réapprend les contres, les duos et l'early / late, et
+  les vérifie sur des games plus récentes que celles apprises (`--styles` ajuste
+  aussi les styles). Demande `numpy`, `scipy`, `pyarrow` et ~250 Mo de games la
+  première fois. Source : [DSCI6523_LeagueofLegends](https://huggingface.co/datasets/rubiogarciaf/DSCI6523_LeagueofLegends),
+  mai–juillet 2026 (patchs 16.9 à 16.14), licence **usage éducatif uniquement**.
 
 ## Détection de smurfs
 

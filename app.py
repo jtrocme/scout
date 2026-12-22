@@ -20,6 +20,8 @@ from scoutlib.riot import RiotClient, RiotError, load_key
 
 WEB = Path(__file__).resolve().parent / "web"
 STYLES = Path(__file__).resolve().parent / "scoutlib" / "styles.json"
+PROFILES = Path(__file__).resolve().parent / "scoutlib" / "profiles.json"
+RATINGS = Path(__file__).resolve().parent / "scoutlib" / "ratings.json"
 app = Flask(__name__, static_folder=None)
 JOBS: dict[str, dict] = {}
 
@@ -120,18 +122,20 @@ def draft_data():
     for every champion, the champion list and their comp styles.
     {"ready": false, "done", "total"} while the u.gg files are being read."""
     try:
-        data = counters.matrix(request.args.get("tier", "emerald_plus"))
+        data = counters.matrix(request.args.get("tier", "emerald_plus"), retry="retry" in request.args)
     except Exception as e:
         return jsonify({"error": f"Données u.gg indisponibles : {e}"}), 502
     if data is None:
         b = counters.BUILD
-        if b["error"]:
+        if b["error"] and not b["running"]:
             return jsonify({"error": b["error"]}), 502
         return jsonify({"ready": False, "done": b["done"], "total": b["total"]})
     st = get_static()
     styles = json.loads(STYLES.read_text(encoding="utf-8"))["champs"]
-    champs = {c["id"]: [c["key"], c["name"], styles.get(c["key"])] for c in st.champs.values()}
-    return jsonify({"ready": True, "version": st.version, "champs": champs, **data})
+    profiles = json.loads(PROFILES.read_text(encoding="utf-8"))["champs"]
+    champs = {c["id"]: [c["key"], c["name"], styles.get(c["key"]), profiles.get(c["key"])] for c in st.champs.values()}
+    team = json.loads(RATINGS.read_text(encoding="utf-8"))
+    return jsonify({"ready": True, "version": st.version, "champs": champs, "team": team, **data})
 
 
 @app.get("/api/reports")
